@@ -1,15 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
-mod groq;
+mod local_ai;
 mod input;
 mod overlay;
-mod secrets;
 mod watcher;
 
 use audio::{AudioController, CapturedAudio, CueKind, MicDevice};
 use overlay::{OverlayHandle, OverlayPhase};
-use secrets::GroqKeyStatus;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -30,8 +28,7 @@ struct Desktop {
     audio: AudioController,
     clips: Arc<Mutex<HashMap<u64, CapturedAudio>>>,
     next_clip_id: Arc<AtomicU64>,
-    groq_key: Mutex<Option<String>>,
-    local_llm: tokio::sync::Mutex<Option<groq::LocalLlmServer>>,
+    local_llm: tokio::sync::Mutex<Option<local_ai::LocalLlmServer>>,
     files: tempfile::TempDir,
     data: PathBuf,
     client: reqwest::Client,
@@ -77,38 +74,13 @@ fn load_settings(state: State<'_, Desktop>) -> Result<Option<serde_json::Value>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(e)),
     };
-    let mut settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(error)?;
-    if let Some(legacy_key) = secrets::strip_plaintext_key(&mut settings) {
-        secrets::save_groq_key(&legacy_key)?;
-        if let Ok(mut guard) = state.groq_key.lock() {
-            *guard = Some(legacy_key);
-        }
-        write_settings_atomic(&state.data, &settings)?;
-    }
+    let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(error)?;
     Ok(Some(settings))
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, Desktop>, mut settings: serde_json::Value) -> Result<()> {
-    // Never persist a plaintext Groq key in zflow-data.json.
-    secrets::strip_plaintext_key(&mut settings);
+fn save_settings(state: State<'_, Desktop>, settings: serde_json::Value) -> Result<()> {
     write_settings_atomic(&state.data, &settings)
-}
-
-#[tauri::command]
-fn get_groq_key_status(state: State<'_, Desktop>) -> Result<GroqKeyStatus> {
-    let guard = state.groq_key.lock().map_err(error)?;
-    Ok(GroqKeyStatus::from_key(guard.as_deref()))
-}
-
-#[tauri::command]
-fn set_groq_key(state: State<'_, Desktop>, key: String) -> Result<GroqKeyStatus> {
-    let trimmed = key.trim();
-    secrets::save_groq_key(trimmed)?;
-    let stored = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    let status = GroqKeyStatus::from_key(stored.as_deref());
-    *state.groq_key.lock().map_err(error)? = stored;
-    Ok(status)
 }
 
 #[tauri::command]
@@ -211,10 +183,7 @@ async fn read_selection() -> Result<String> {
 async fn transcribe(
     state: State<'_, Desktop>,
     clip_id: u64,
-    local_command: Option<String>,
-    model: Option<String>,
-    language: String,
-    hint: String,
+    local_command: String,
 ) -> Result<String> {
     let clip = state
         .clips
@@ -227,27 +196,7 @@ async fn transcribe(
         return Ok(String::new());
     }
 
-    if let Some(local) = local_command {
-        return groq::transcribe_local(state.files.path(), &local, &clip.samples).await;
-    }
-
-    let api_key = state
-        .groq_key
-        .lock()
-        .map_err(error)?
-        .clone()
-        .filter(|k| !k.is_empty())
-        .ok_or("Add your Groq API key in Settings first")?;
-
-    groq::transcribe_groq(
-        &state.client,
-        &api_key,
-        &clip.samples,
-        model.as_deref(),
-        &language,
-        &hint,
-    )
-    .await
+    local_ai::transcribe_local(state.files.path(), &local_command, &clip.samples).await
 }
 
 #[tauri::command]
@@ -257,21 +206,19 @@ async fn polish(
     system_prompt: String,
     user_content: String,
     instruction: Option<String>,
-    model: Option<String>,
-    large: bool,
     provider: Option<String>,
     local_url: Option<String>,
     local_model: Option<String>,
     local_exe: Option<String>,
     local_model_path: Option<String>,
 ) -> Result<String> {
-    match provider.as_deref().unwrap_or("groq") {
+    match provider.as_deref().unwrap_or("local_gguf") {
         "local_server" => {
             let base = local_url
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(groq::DEFAULT_LOCAL_REFINE_URL);
-            groq::polish_local_http(
+                .unwrap_or(local_ai::DEFAULT_LOCAL_REFINE_URL);
+            local_ai::polish_local_http(
                 &state.client,
                 base,
                 local_model.as_deref(),
@@ -283,9 +230,9 @@ async fn polish(
         }
         "local_gguf" => {
             let (exe, is_server) =
-                groq::validate_local_llm_exe(local_exe.as_deref().unwrap_or_default())?;
+                local_ai::validate_local_llm_exe(local_exe.as_deref().unwrap_or_default())?;
             let model_path =
-                groq::validate_gguf_model_path(local_model_path.as_deref().unwrap_or_default())?;
+                local_ai::validate_gguf_model_path(local_model_path.as_deref().unwrap_or_default())?;
             if is_server {
                 let base_url = {
                     let mut guard = state.local_llm.lock().await;
@@ -300,13 +247,13 @@ async fn polish(
                     } else {
                         guard.take();
                         let srv =
-                            groq::start_local_llm_server(&state.client, &exe, &model_path).await?;
+                            local_ai::start_local_llm_server(&state.client, &exe, &model_path).await?;
                         let url = srv.base_url();
                         *guard = Some(srv);
                         url
                     }
                 };
-                groq::polish_local_http(
+                local_ai::polish_local_http(
                     &state.client,
                     &base_url,
                     Some("local-model"),
@@ -316,7 +263,7 @@ async fn polish(
                 )
                 .await
             } else {
-                groq::polish_local_cli(
+                local_ai::polish_local_cli(
                     &exe,
                     &model_path,
                     &system_prompt,
@@ -326,26 +273,7 @@ async fn polish(
                 .await
             }
         }
-        _ => {
-            let api_key = state
-                .groq_key
-                .lock()
-                .map_err(error)?
-                .clone()
-                .filter(|k| !k.is_empty())
-                .ok_or("Add your Groq API key in Settings first")?;
-
-            groq::polish_groq(
-                &state.client,
-                &api_key,
-                &system_prompt,
-                &user_content,
-                instruction.as_deref(),
-                model.as_deref(),
-                large,
-            )
-            .await
-        }
+        _ => Err("Select a local refinement model in Settings.".into()),
     }
 }
 
@@ -452,14 +380,12 @@ fn main() {
             let files = tempfile::Builder::new().prefix("zflow-").tempdir()?;
             cleanup_stale_temp_dirs(&std::env::temp_dir(), files.path());
 
-            let initial_key = secrets::load_groq_key().unwrap_or(None);
             app.manage(Desktop {
                 watcher: Mutex::new(None),
                 overlay: Arc::new(Mutex::new(None)),
                 audio: AudioController::new(),
                 clips: Arc::new(Mutex::new(HashMap::new())),
                 next_clip_id: Arc::new(AtomicU64::new(1)),
-                groq_key: Mutex::new(initial_key),
                 local_llm: tokio::sync::Mutex::new(None),
                 files,
                 data,
@@ -533,8 +459,6 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
-            get_groq_key_status,
-            set_groq_key,
             open_data_folder,
             list_microphones,
             start_watcher,

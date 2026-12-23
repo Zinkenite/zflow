@@ -106,20 +106,12 @@
   <div class="head"><h1>Settings</h1></div>
   <div class="settings-stack">
     <section class="settings-card">
-      <div class="card-head card-head-split">
-        <div>
-          <h2>Speech-to-text</h2>
-          <p class="card-sub">Converts your voice recording into raw text.</p>
-        </div>
-        <div class="seg" id="sttSeg" role="radiogroup" aria-label="Speech-to-text provider">
-          <button type="button" data-engine="groq" aria-pressed="true">Groq Cloud</button>
-          <button type="button" data-engine="local" aria-pressed="false">Local Whisper</button>
-        </div>
+      <div class="card-head">
+        <h2>Speech-to-text</h2>
+        <p class="card-sub">Converts your voice recording into raw text with Local Whisper.</p>
       </div>
       <div class="set-grid">
-        <label class="f">Language<select id="lang"><option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option><option value="de">German</option><option value="pt">Portuguese</option><option value="ko">Korean</option><option value="ja">Japanese</option><option value="zh">Chinese</option><option value="auto">Auto-detect</option></select></label>
-        <label class="f" id="sttGroqField">Whisper model<input id="groqWhisperModel" placeholder="whisper-large-v3-turbo"></label>
-        <div class="f full" id="sttLocalField" hidden>
+        <div class="f full" id="sttLocalField">
           <label for="localCmd">Local Whisper command</label>
           <div class="inline-field">
             <input id="localCmd" placeholder="whisper-cli.exe … -f &quot;{file}&quot;">
@@ -137,23 +129,12 @@
           <p class="card-sub">Cleans up punctuation, filler words, styles, and Command Mode.</p>
         </div>
         <div class="seg" id="refineSeg" role="radiogroup" aria-label="Text refinement provider">
-          <button type="button" data-refine="groq" aria-pressed="true">Groq Cloud</button>
-          <button type="button" data-refine="local" aria-pressed="false">Local model</button>
+          <button type="button" data-refine="local" aria-pressed="true">Local model</button>
           <button type="button" data-refine="off" aria-pressed="false">Off</button>
         </div>
       </div>
 
-      <div class="set-grid" id="refineGroqFields">
-        <label class="f">Fast cleanup model<input id="groqFastModel" placeholder="openai/gpt-oss-20b"></label>
-        <label class="f">Large / Command model<input id="groqLargeModel" placeholder="openai/gpt-oss-120b"></label>
-        <div class="full card-actions">
-          <button type="button" id="resetModels">Reset Groq defaults</button>
-          <button type="button" id="testRefineGroq">Test refinement</button>
-          <small id="refineGroqStatus" class="key-status"></small>
-        </div>
-      </div>
-
-      <div class="set-grid" id="refineLocalFields" hidden>
+      <div class="set-grid" id="refineLocalFields">
         <label class="f full">Local runtime<select id="localRefineMode">
           <option value="gguf">Local GGUF file (llama-server.exe / llama-cli.exe)</option>
           <option value="server">OpenAI-compatible local server (Ollama / LM Studio / llama-server)</option>
@@ -184,24 +165,7 @@
         </div>
       </div>
 
-      <p class="card-note" id="refineOffNote" hidden>AI clean-up is off. Dictation uses basic punctuation (or Raw mode). Command Mode requires Groq Cloud or a local model.</p>
-    </section>
-
-    <section class="settings-card" id="groqAccountCard">
-      <div class="card-head">
-        <h2>Groq API key</h2>
-        <p class="card-sub">Shared by Groq Cloud speech-to-text and Groq Cloud text refinement.</p>
-      </div>
-      <div class="set-grid">
-        <div class="f full">
-          <div class="inline-field">
-            <input id="groqKey" type="password" autocomplete="off" placeholder="Enter gsk_… key" aria-label="Groq API key">
-            <button type="button" id="saveGroqKey">Save</button>
-            <button type="button" id="clearGroqKey">Clear</button>
-          </div>
-          <small id="keyStatus" class="key-status"></small>
-        </div>
-      </div>
+      <p class="card-note" id="refineOffNote" hidden>AI clean-up is off. Dictation uses basic punctuation (or Raw mode). Command Mode requires a local model.</p>
     </section>
 
     <section class="settings-card">
@@ -233,10 +197,7 @@
     <section class="settings-card">
       <div class="card-head"><h2>Usage</h2></div>
       <div class="usage" id="usageSet">
-        <div class="ur"><span>Last hour</span><div class="bar"><i id="shBar"></i></div><em id="shTxt"></em></div>
-        <div class="ur"><span>Last 24 hours</span><div class="bar"><i id="sdBar"></i></div><em id="sdTxt"></em></div>
         <div class="ustats" id="ustats"></div>
-        <small>Rolling Groq audio window (free tier: 7,200 s/hr, 28,800 s/day).</small>
       </div>
     </section>
 

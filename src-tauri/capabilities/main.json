@@ -4,8 +4,6 @@
   "permissions": [
     "allow-load-settings",
     "allow-save-settings",
-    "allow-get-groq-key-status",
-    "allow-set-groq-key",
     "allow-open-data-folder",
     "allow-list-microphones",
     "allow-start-watcher",

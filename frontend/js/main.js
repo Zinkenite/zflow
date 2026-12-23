@@ -12,11 +12,8 @@ import {
   buildCommandPrompts,
   buildPolishPrompts,
   computeStats,
-  computeUsage,
   countWords,
-  DEFAULT_MODELS,
   extractVoiceCommands,
-  formatDuration,
   MODES,
   parseCommandMode,
   protectSnippets,
@@ -40,7 +37,6 @@ const LOG = [];
 const waveform = new WaveformCanvas($('#wave'));
 
 let st = getState();
-let keyStatus = { configured: false, masked: '' };
 let engineOk = false;
 let phase = 'idle';
 let capture = null;
@@ -117,41 +113,9 @@ $('#winClose').onclick = () => mainWindow.close().catch(log);
 void mainWindow.onResized(() => updateMaximizeButton().catch(log)).catch(log);
 void updateMaximizeButton().catch(log);
 
-/* ---------- Usage, Stats & History ---------- */
-
-function formatUsageValue(seconds) {
-  return seconds >= 60 ? `${(seconds / 60).toFixed(1)} min` : `${Math.round(seconds)} s`;
-}
-
-function renderUsage() {
-  const usage = computeUsage(st.use);
-  st.use = usage.filtered;
-  const pairs = [
-    ['sh', usage.hour],
-    ['sd', usage.day],
-  ];
-  for (const [id, data] of pairs) {
-    const bar = $(`#${id}Bar`);
-    const label = $(`#${id}Txt`);
-    if (!bar || !label) continue;
-    bar.style.width = `${data.pct}%`;
-    bar.classList.toggle('hi', data.pct >= 80);
-    label.textContent =
-      `${formatUsageValue(data.used)} / ${formatUsageValue(data.limit)}` +
-      (data.hasEntries ? ` · frees up in ${formatDuration(data.freesInMs)}` : '');
-  }
-}
-
-setInterval(() => {
-  try {
-    renderUsage();
-  } catch {
-    // Ignore transient DOM update errors.
-  }
-}, 30000);
+/* ---------- Stats & History ---------- */
 
 function renderStats() {
-  renderUsage();
   const stats = computeStats(st.hist);
   const ustats = $('#ustats');
   if (ustats) {
@@ -407,66 +371,7 @@ $('#snipAdd').onsubmit = (event) => {
   renderRows();
 };
 
-/* ---------- Settings & Secure Key Storage ---------- */
-
-function renderKeyStatus() {
-  const label = $('#keyStatus');
-  if (!label) return;
-  if (keyStatus.configured) {
-    label.textContent = `Saved in Windows Credential Manager (${keyStatus.masked})`;
-    label.classList.add('ok');
-  } else if (keyStatus.masked) {
-    label.textContent = `Stored key looks invalid (${keyStatus.masked}). Enter a valid Groq key.`;
-    label.classList.remove('ok');
-  } else {
-    label.textContent = 'No Groq key saved yet.';
-    label.classList.remove('ok');
-  }
-}
-
-async function refreshKeyStatus() {
-  try {
-    keyStatus = await invoke('get_groq_key_status');
-  } catch (err) {
-    log(`Could not check Groq key status: ${err}`);
-  }
-  renderKeyStatus();
-  updateStatus();
-}
-
-$('#saveGroqKey').onclick = async () => {
-  const input = $('#groqKey');
-  const value = input.value.trim();
-  if (!value) {
-    toast('Paste a Groq API key before clicking Save key.');
-    return;
-  }
-  try {
-    keyStatus = await invoke('set_groq_key', { key: value });
-    input.value = '';
-    renderKeyStatus();
-    updateStatus();
-    toast(
-      keyStatus.configured
-        ? 'Groq API key saved securely.'
-        : 'Key saved, but it does not look like a valid Groq key.',
-    );
-  } catch (err) {
-    toast(`Could not save Groq key: ${err}`);
-  }
-};
-
-$('#clearGroqKey').onclick = async () => {
-  try {
-    keyStatus = await invoke('set_groq_key', { key: '' });
-    $('#groqKey').value = '';
-    renderKeyStatus();
-    updateStatus();
-    toast('Groq API key removed from Windows Credential Manager.');
-  } catch (err) {
-    toast(`Could not clear Groq key: ${err}`);
-  }
-};
+/* ---------- Settings & Local Model Pickers ---------- */
 
 $('#pickWhisper').onclick = async () => {
   try {
@@ -547,19 +452,7 @@ async function runRefineTest(statusSelector, buttonSelector) {
   }
 }
 
-$('#testRefineGroq').onclick = () => void runRefineTest('#refineGroqStatus', '#testRefineGroq');
 $('#testRefineLocal').onclick = () => void runRefineTest('#refineLocalStatus', '#testRefineLocal');
-
-$('#resetModels').onclick = () => {
-  st.cfg.groqWhisperModel = DEFAULT_MODELS.whisper;
-  st.cfg.groqFastModel = DEFAULT_MODELS.fast;
-  st.cfg.groqLargeModel = DEFAULT_MODELS.large;
-  $('#groqWhisperModel').value = DEFAULT_MODELS.whisper;
-  $('#groqFastModel').value = DEFAULT_MODELS.fast;
-  $('#groqLargeModel').value = DEFAULT_MODELS.large;
-  persist();
-  toast('Groq models reset to defaults.');
-};
 
 function showKey() {
   const button = $('#keyCap');
@@ -703,18 +596,10 @@ async function refreshMics() {
 
 function syncEngineUI() {
   const c = st.cfg;
-  const isLocalStt = c.engine === 'local';
-  for (const btn of $$('#sttSeg button')) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.engine === c.engine));
-  }
-  $('#sttGroqField').hidden = isLocalStt;
-  $('#sttLocalField').hidden = !isLocalStt;
-
-  const refine = c.refineEngine || 'groq';
+  const refine = c.refineEngine === 'off' ? 'off' : 'local';
   for (const btn of $$('#refineSeg button')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.refine === refine));
   }
-  $('#refineGroqFields').hidden = refine !== 'groq';
   $('#refineLocalFields').hidden = refine !== 'local';
   $('#refineOffNote').hidden = refine !== 'off';
 
@@ -723,22 +608,10 @@ function syncEngineUI() {
   $('#refineExeFields').hidden = !isGguf;
   $('#refineUrlField').hidden = isGguf;
   $('#refineModelField').hidden = isGguf;
-
-  const needsGroq = c.engine === 'groq' || refine === 'groq';
-  $('#groqAccountCard').hidden = !needsGroq;
 }
 
 function bindSettings() {
   const c = st.cfg;
-
-  $('#sttSeg').onclick = (event) => {
-    const btn = event.target.closest('button[data-engine]');
-    if (!btn) return;
-    c.engine = btn.dataset.engine;
-    persist();
-    syncEngineUI();
-    updateStatus();
-  };
 
   $('#refineSeg').onclick = (event) => {
     const btn = event.target.closest('button[data-refine]');
@@ -752,7 +625,6 @@ function bindSettings() {
 
   for (const key of [
     'localCmd',
-    'lang',
     'wake',
     'localRefineMode',
     'localRefineModelPath',
@@ -769,18 +641,6 @@ function bindSettings() {
       $('#wakeEx').textContent = c.wake || 'ZFlow';
       syncEngineUI();
       updateStatus();
-    };
-  }
-  for (const [id, field] of [
-    ['groqWhisperModel', 'groqWhisperModel'],
-    ['groqFastModel', 'groqFastModel'],
-    ['groqLargeModel', 'groqLargeModel'],
-  ]) {
-    const el = $(`#${id}`);
-    el.value = c[field] || '';
-    el.onchange = () => {
-      c[field] = el.value.trim();
-      persist();
     };
   }
 
@@ -850,7 +710,6 @@ function bindSettings() {
 
 function isRefinementReady() {
   const c = st.cfg;
-  if (c.refineEngine === 'groq') return keyStatus.configured;
   if (c.refineEngine === 'local') {
     return c.localRefineMode === 'server'
       ? Boolean(c.localRefineUrl)
@@ -861,10 +720,8 @@ function isRefinementReady() {
 
 function updateBanner() {
   const container = $('#banner');
-  const needsGroqKey =
-    (st.cfg.engine === 'groq' || st.cfg.refineEngine === 'groq') && !keyStatus.configured;
-  container.innerHTML = needsGroqKey
-    ? '<div class="banner"><p><b>Add your free Groq key</b> for Groq Cloud, or switch Speech-to-text and Text refinement to Local in Settings.</p><button id="bSet" type="button">Open Settings</button></div>'
+  container.innerHTML = !st.cfg.localCmd
+    ? '<div class="banner"><p><b>Configure Local Whisper</b> in Settings to start dictating.</p><button id="bSet" type="button">Open Settings</button></div>'
     : '';
   const openBtn = $('#bSet');
   if (openBtn) openBtn.onclick = () => openView('settings');
@@ -872,15 +729,9 @@ function updateBanner() {
 
 function updateStatus() {
   const c = st.cfg;
-  const sttOk = c.engine === 'groq' ? keyStatus.configured : Boolean(c.localCmd);
-  const sttLabel = c.engine === 'groq' ? 'Groq' : 'Local';
-  const refineLabel =
-    c.refineEngine === 'groq' ? 'Groq AI' : c.refineEngine === 'local' ? 'Local AI' : 'Raw';
-  const label = !sttOk
-    ? c.engine === 'groq'
-      ? 'Groq setup needed'
-      : 'Local setup needed'
-    : `${sttLabel} · ${refineLabel}`;
+  const sttOk = Boolean(c.localCmd);
+  const refineLabel = c.refineEngine === 'local' ? 'Local AI' : 'Raw';
+  const label = !sttOk ? 'Whisper setup needed' : `Local · ${refineLabel}`;
   engineOk = sttOk;
   $('#engDot').classList.toggle('on', sttOk);
   $('#engLbl').textContent = label;
@@ -1187,8 +1038,6 @@ async function callPolish(prompts, { throwOnError = false } = {}) {
         systemPrompt: prompts.systemPrompt,
         userContent: prompts.userContent,
         instruction: prompts.instruction ?? null,
-        model: null,
-        large: prompts.large,
         provider: isServer ? 'local_server' : 'local_gguf',
         localUrl: isServer ? c.localRefineUrl || null : null,
         localModel: isServer ? c.localRefineModel || null : null,
@@ -1201,32 +1050,7 @@ async function callPolish(prompts, { throwOnError = false } = {}) {
       return null;
     }
   }
-
-  if (!keyStatus.configured) {
-    if (throwOnError) {
-      throw new Error('Add your Groq API key in Settings first.');
-    }
-    return null;
-  }
-  const model = prompts.large ? c.groqLargeModel : c.groqFastModel;
-  try {
-    return await invoke('polish', {
-      systemPrompt: prompts.systemPrompt,
-      userContent: prompts.userContent,
-      instruction: prompts.instruction ?? null,
-      model: model || null,
-      large: prompts.large,
-      provider: 'groq',
-      localUrl: null,
-      localModel: null,
-      localExe: null,
-      localModelPath: null,
-    });
-  } catch (err) {
-    log(`Cleanup failed: ${err}`);
-    if (throwOnError) throw err;
-    return null;
-  }
+  return null;
 }
 
 async function grabSelection() {
@@ -1256,25 +1080,11 @@ async function processCapture(clipId, secs) {
   try {
     const c = st.cfg;
     setStateLabel('Transcribing…');
-    const hintTerms = st.dict.map((d) => d.to);
-    if (c.commandMode !== false && c.wake) {
-      hintTerms.unshift(c.wake);
-    }
-    const hint = hintTerms
-      .join(', ')
-      .replace(/[^\w ,.\-]/g, '')
-      .slice(0, 400);
     const transcribed = await invoke('transcribe', {
       clipId,
-      localCommand: c.engine === 'local' ? c.localCmd : null,
-      model: c.engine === 'groq' ? c.groqWhisperModel || null : null,
-      language: c.lang,
-      hint,
+      localCommand: c.localCmd,
     });
-    const raw =
-      c.engine === 'local'
-        ? stripLocalWhisperTimestamps(transcribed)
-        : String(transcribed ?? '').trim();
+    const raw = stripLocalWhisperTimestamps(transcribed);
 
     if (!raw) {
       setUiPhase('idle', { syncOverlay: true });
@@ -1300,7 +1110,7 @@ async function finishDictation(raw, secs) {
   if (command) {
     if (c.refineEngine === 'off' || !isRefinementReady()) {
       setUiPhase('idle', { syncOverlay: true });
-      toast('Command Mode needs Groq Cloud or a local refinement model. Configure one in Settings.');
+      toast('Command Mode needs a local refinement model. Configure one in Settings.');
       return;
     }
     const selection = await grabSelection();
@@ -1316,7 +1126,7 @@ async function finishDictation(raw, secs) {
     }
     if (out === null) {
       setUiPhase('idle', { syncOverlay: true });
-      toast('Command Mode needs Groq Cloud or a local refinement model. Configure one in Settings.');
+      toast('Command Mode needs a local refinement model. Configure one in Settings.');
       return;
     }
   } else {
@@ -1351,10 +1161,6 @@ async function finishDictation(raw, secs) {
   };
   st.hist.unshift(entry);
   st.hist = st.hist.slice(0, 500);
-  if (c.engine === 'groq') {
-    st.use.push({ t: entry.t, secs });
-    st.use.sort((a, b) => a.t - b.t);
-  }
   persist();
   renderRecent();
 
@@ -1391,7 +1197,6 @@ $('#testPaste').onclick = () => {
   } catch (err) {
     toast(`ZFlow could not load settings: ${err}`);
   }
-  await refreshKeyStatus();
   await refreshMics();
   bindSettings();
   showKey();

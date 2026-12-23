@@ -5,8 +5,6 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "load_settings",
             "save_settings",
-            "get_groq_key_status",
-            "set_groq_key",
             "open_data_folder",
             "list_microphones",
             "start_watcher",

@@ -1,5 +1,3 @@
-import { DEFAULT_MODELS } from './text.js';
-
 const { invoke } = window.__TAURI__.core;
 
 export const DEFAULT_LOCAL_CMD =
@@ -14,9 +12,9 @@ export const DEFAULT_LOCAL_REFINE_MODEL = 'qwen2.5:3b';
 export function defaultState() {
   return {
     cfg: {
-      engine: 'groq',
+      engine: 'local',
       localCmd: DEFAULT_LOCAL_CMD,
-      refineEngine: 'groq',
+      refineEngine: 'local',
       localRefineMode: 'gguf',
       localRefineModelPath: DEFAULT_LOCAL_REFINE_MODEL_PATH,
       localRefineExe: DEFAULT_LOCAL_REFINE_EXE,
@@ -33,11 +31,7 @@ export function defaultState() {
       custom: 'Write like a confident founder: short sentences, no fluff.',
       commandMode: true,
       wake: 'ZFlow',
-      lang: 'en',
       hands: true,
-      groqWhisperModel: DEFAULT_MODELS.whisper,
-      groqFastModel: DEFAULT_MODELS.fast,
-      groqLargeModel: DEFAULT_MODELS.large,
     },
     hist: [],
     use: [],
@@ -66,7 +60,6 @@ export function getState() {
 export function saveState(onError) {
   if (!storageReady) return;
   const snapshot = structuredClone(state);
-  delete snapshot.cfg.groqKey;
   saves = saves
     .then(() => invoke('save_settings', { settings: snapshot }))
     .catch((err) => {
@@ -83,17 +76,11 @@ export async function loadState() {
       ...data,
       cfg: { ...defaults.cfg, ...(data.cfg || {}) },
     };
-    delete state.cfg.groqKey;
     delete state.cfg.hotkey;
   }
-  if (!['groq', 'local'].includes(state.cfg.engine)) {
-    state.cfg.engine = 'groq';
-  }
-  if (!data?.cfg?.refineEngine) {
-    state.cfg.refineEngine = state.cfg.aiClean === false ? 'off' : 'groq';
-  }
-  if (!['groq', 'local', 'off'].includes(state.cfg.refineEngine)) {
-    state.cfg.refineEngine = 'groq';
+  state.cfg.engine = 'local';
+  if (!['local', 'off'].includes(state.cfg.refineEngine)) {
+    state.cfg.refineEngine = state.cfg.aiClean === false ? 'off' : 'local';
   }
   state.cfg.aiClean = state.cfg.refineEngine !== 'off';
   if (!['gguf', 'server'].includes(state.cfg.localRefineMode)) {
