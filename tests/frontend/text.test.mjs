@@ -106,7 +106,7 @@ test('buildPolishPrompts and buildCommandPrompts separate system and user conten
     'say hi to [[SNIP_0]]',
   );
   assert.equal(polish.large, true);
-  assert.match(polish.systemPrompt, /ZFlow/);
+  assert.doesNotMatch(polish.systemPrompt, /ZFlow/);
   assert.equal(polish.userContent, 'say hi to [[SNIP_0]]');
 
   const cmd = buildCommandPrompts('Make formal', 'yo what is up');

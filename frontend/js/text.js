@@ -211,16 +211,11 @@ export function shouldUseAiCleanup(cfg, text) {
   return true;
 }
 
-export function buildPolishPrompts(cfg, dict, text) {
+export function buildPolishPrompts(cfg, _dict, text) {
   const mode = MODES.find((m) => m.id === cfg.mode);
   const instruction = cfg.mode === 'custom' ? cfg.custom : (mode?.p ?? MODES[0].p);
-  const terms = (dict || [])
-    .map((d) => String(d?.to ?? '').trim())
-    .filter(Boolean)
-    .join(', ');
   const systemPrompt = [
     instruction,
-    `Spell these terms exactly: ${terms || '(none)'}.`,
     `Keep any URLs or snippet tokens (like [[SNIP_0]]) exactly as written. ${SMART_INSTRUCTION}`,
     'Return ONLY the final text with no preamble, quotes or explanation.',
   ].join('\n');

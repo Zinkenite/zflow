@@ -186,27 +186,6 @@ pub fn encode_wav(samples: &[i16]) -> Vec<u8> {
     out
 }
 
-pub fn encode_flac(samples: &[i16]) -> Result<Vec<u8>, String> {
-    use flacenc::{bitsink::ByteSink, component::BitRepr, error::Verify};
-
-    if samples.is_empty() {
-        return Err("Cannot encode empty audio as FLAC".into());
-    }
-    let wide: Vec<i32> = samples.iter().map(|&s| i32::from(s)).collect();
-    let config = flacenc::config::Encoder::default()
-        .into_verified()
-        .map_err(|(_, err)| format!("Invalid FLAC encoder config: {err:?}"))?;
-    let source =
-        flacenc::source::MemSource::from_samples(&wide, 1, 16, TARGET_SAMPLE_RATE as usize);
-    let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|err| format!("FLAC encoding failed: {err:?}"))?;
-    let mut sink = ByteSink::new();
-    stream
-        .write(&mut sink)
-        .map_err(|err| format!("FLAC serialization failed: {err:?}"))?;
-    Ok(sink.as_slice().to_vec())
-}
-
 pub fn list_devices() -> Result<Vec<MicDevice>, String> {
     let host = cpal::default_host();
     let devices = host
@@ -629,22 +608,6 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(wav[40..44].try_into().unwrap()),
             (samples.len() * 2) as u32
-        );
-    }
-
-    #[test]
-    fn encodes_flac_smaller_than_wav_with_magic_header() {
-        let samples: Vec<i16> = (0..16_000)
-            .map(|i| ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 16_000.0).sin() * 10000.0) as i16)
-            .collect();
-        let wav = encode_wav(&samples);
-        let flac = encode_flac(&samples).expect("FLAC encode should succeed");
-        assert_eq!(&flac[0..4], b"fLaC");
-        assert!(
-            flac.len() < wav.len(),
-            "FLAC ({}) should be smaller than WAV ({})",
-            flac.len(),
-            wav.len()
         );
     }
 }
