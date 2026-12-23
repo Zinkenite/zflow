@@ -1,0 +1,25 @@
+{
+  "productName": "ZFlow",
+  "mainBinaryName": "ZFlow",
+  "version": "1.0.0",
+  "identifier": "app.zflow.dictation",
+  "build": { "frontendDist": "../frontend" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "label": "main", "title": "ZFlow", "width": 1040, "height": 720,
+      "minWidth": 380, "minHeight": 560,
+      "decorations": false, "backgroundColor": "#21222c"
+    }],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["../build/icon.ico", "../build/icon.png"],
+    "windows": { "nsis": { "installerIcon": "../build/icon.ico" } }
+  }
+}

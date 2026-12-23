@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZFlow Dictation</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="titlebar" data-tauri-drag-region>
+  <div class="brand" data-tauri-drag-region><img class="brand-mark" src="icon.png" alt="" draggable="false" data-tauri-drag-region><span data-tauri-drag-region>ZFlow</span></div>
+  <div class="window-controls">
+    <button id="winMin" class="window-button minimize" type="button" aria-label="Minimize" title="Minimize"></button>
+    <button id="winMax" class="window-button maximize" type="button" aria-label="Maximize" title="Maximize"></button>
+    <button id="winClose" class="window-button close" type="button" aria-label="Close to tray" title="Close to tray"></button>
+  </div>
+</header>
+<div class="app">
+<aside class="side">
+  <nav class="nav" id="nav" aria-label="Main navigation">
+    <div class="nav-group">
+      <button data-v="home" aria-current="page">Home</button>
+      <button data-v="history">History</button>
+    </div>
+    <div class="nav-group">
+      <button data-v="style">Style</button>
+      <button data-v="dict">Dictionary</button>
+      <button data-v="snips">Snippets</button>
+    </div>
+    <div class="nav-group nav-bottom">
+      <button data-v="settings">Settings</button>
+    </div>
+  </nav>
+  <div class="foot"><span class="dot" id="engDot"></span><span id="engLbl">Checking…</span></div>
+</aside>
+<main id="main" data-view="home">
+<div id="banner"></div>
+
+<section class="view on" id="v-home">
+  <div class="head"><h1>Dictation</h1></div>
+  <section class="console" aria-label="Dictation controls" data-phase="idle">
+    <div class="console-body">
+      <div class="session">
+        <h2 class="state" id="state" role="status">Ready to listen</h2>
+        <div class="shortcut" id="keyLbl"></div>
+      </div>
+      <button class="talk" id="talk" type="button">Start dictation</button>
+    </div>
+    <div class="wave" aria-hidden="true"><canvas id="wave"></canvas></div>
+    <div class="live" id="live" aria-live="polite"></div>
+    <div class="styles"><span id="styleLabel">Writing style</span><div class="chips" id="chips" role="group" aria-labelledby="styleLabel"></div></div>
+  </section>
+  <section class="activity" aria-labelledby="activityTitle">
+    <h2 id="activityTitle">Activity</h2>
+    <div class="stats">
+      <div><b id="sWords">0</b><span>words this week</span></div>
+      <div><b id="sWpm">0</b><span>avg words / min</span></div>
+      <div><b id="sSaved">0m</b><span>saved vs typing</span></div>
+      <div><b id="sCount">0</b><span>dictations</span></div>
+    </div>
+  </section>
+  <section class="latest" aria-labelledby="recentTitle">
+    <div class="section-head"><h2 id="recentTitle">Recent dictations</h2><button id="openHistory" type="button">View history</button></div>
+    <div id="recent"></div>
+  </section>
+</section>
+
+<section class="view" id="v-history">
+  <div class="head">
+    <h1>History</h1>
+    <div class="head-actions">
+      <input id="q" placeholder="Search what you said" type="search" aria-label="Search history">
+      <button id="exportHist" type="button">Export JSON</button>
+      <button id="clearHist" type="button">Clear history</button>
+    </div>
+  </div>
+  <div id="hist"></div>
+</section>
+
+<section class="view" id="v-style">
+  <div class="head"><h1>Style</h1></div>
+  <div class="modes" id="modes"></div>
+  <label class="f" id="stylePromptField" hidden><span id="stylePromptLabel">Custom style prompt</span><textarea id="customTxt" rows="4" placeholder="Write instructions for how ZFlow should rewrite your dictation…"></textarea></label>
+  <div class="cmd-row">
+    <label class="tog cmd-tog">
+      <input type="checkbox" id="commandMode">
+      <span>Command Mode <small>Say “Hey <span id="wakeEx">ZFlow</span>, …” to edit or write</small></span>
+    </label>
+    <input id="wake" class="cmd-wake" aria-label="Wake phrase" placeholder="ZFlow">
+  </div>
+</section>
+
+<section class="view" id="v-dict">
+  <div class="head"><h1>Dictionary</h1></div>
+  <form class="add" id="dictAdd"><input id="dFrom" aria-label="Heard as" placeholder="Heard as (e.g. claude code)" required><input id="dTo" aria-label="Write as" placeholder="Write as (e.g. Claude Code)" required><button>Add word</button></form>
+  <div class="rows" id="dictRows"></div>
+</section>
+
+<section class="view" id="v-snips">
+  <div class="head"><h1>Snippets</h1></div>
+  <form class="add" id="snipAdd"><input id="sTrig" aria-label="Spoken trigger" placeholder="Trigger (e.g. my calendar link)" required><textarea id="sText" aria-label="Expanded text" rows="1" placeholder="Expands to…" required></textarea><button>Add snippet</button></form>
+  <div class="rows" id="snipRows"></div>
+</section>
+
+<section class="view" id="v-settings">
+  <div class="head"><h1>Settings</h1></div>
+  <div class="settings-stack">
+    <section class="settings-card">
+      <div class="card-head card-head-split">
+        <div>
+          <h2>Speech-to-text</h2>
+          <p class="card-sub">Converts your voice recording into raw text.</p>
+        </div>
+        <div class="seg" id="sttSeg" role="radiogroup" aria-label="Speech-to-text provider">
+          <button type="button" data-engine="groq" aria-pressed="true">Groq Cloud</button>
+          <button type="button" data-engine="local" aria-pressed="false">Local Whisper</button>
+        </div>
+      </div>
+      <div class="set-grid">
+        <label class="f">Language<select id="lang"><option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option><option value="de">German</option><option value="pt">Portuguese</option><option value="ko">Korean</option><option value="ja">Japanese</option><option value="zh">Chinese</option><option value="auto">Auto-detect</option></select></label>
+        <label class="f" id="sttGroqField">Whisper model<input id="groqWhisperModel" placeholder="whisper-large-v3-turbo"></label>
+        <div class="f full" id="sttLocalField" hidden>
+          <label for="localCmd">Local Whisper command</label>
+          <div class="inline-field">
+            <input id="localCmd" placeholder="whisper-cli.exe … -f &quot;{file}&quot;">
+            <button type="button" id="pickWhisper">Browse…</button>
+          </div>
+          <small><code>{file}</code> is replaced with the 16 kHz WAV recording.</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="card-head card-head-split">
+        <div>
+          <h2>Text refinement</h2>
+          <p class="card-sub">Cleans up punctuation, filler words, styles, and Command Mode.</p>
+        </div>
+        <div class="seg" id="refineSeg" role="radiogroup" aria-label="Text refinement provider">
+          <button type="button" data-refine="groq" aria-pressed="true">Groq Cloud</button>
+          <button type="button" data-refine="local" aria-pressed="false">Local model</button>
+          <button type="button" data-refine="off" aria-pressed="false">Off</button>
+        </div>
+      </div>
+
+      <div class="set-grid" id="refineGroqFields">
+        <label class="f">Fast cleanup model<input id="groqFastModel" placeholder="openai/gpt-oss-20b"></label>
+        <label class="f">Large / Command model<input id="groqLargeModel" placeholder="openai/gpt-oss-120b"></label>
+        <div class="full card-actions">
+          <button type="button" id="resetModels">Reset Groq defaults</button>
+          <button type="button" id="testRefineGroq">Test refinement</button>
+          <small id="refineGroqStatus" class="key-status"></small>
+        </div>
+      </div>
+
+      <div class="set-grid" id="refineLocalFields" hidden>
+        <label class="f full">Local runtime<select id="localRefineMode">
+          <option value="gguf">Local GGUF file (llama-server.exe / llama-cli.exe)</option>
+          <option value="server">OpenAI-compatible local server (Ollama / LM Studio / llama-server)</option>
+        </select></label>
+
+        <div class="f full" id="refineGgufFields">
+          <label for="localRefineModelPath">GGUF model file</label>
+          <div class="inline-field">
+            <input id="localRefineModelPath" placeholder="C:\Storage\zcode\local_models\qwen2.5-3b-instruct-q4_k_m.gguf">
+            <button type="button" id="pickGguf">Browse…</button>
+          </div>
+        </div>
+        <div class="f full" id="refineExeFields">
+          <label for="localRefineExe">LLM executable</label>
+          <div class="inline-field">
+            <input id="localRefineExe" placeholder="C:\Storage\zcode\local_models\bin\llama\llama-server.exe">
+            <button type="button" id="pickLlmExe">Browse…</button>
+          </div>
+          <small><code>llama-server.exe</code> stays warm in GPU memory; <code>llama-cli.exe</code> runs per dictation.</small>
+        </div>
+
+        <label class="f" id="refineUrlField" hidden>Server URL<input id="localRefineUrl" placeholder="http://127.0.0.1:11434/v1"></label>
+        <label class="f" id="refineModelField" hidden>Model name<input id="localRefineModel" placeholder="qwen2.5:3b"></label>
+
+        <div class="full card-actions">
+          <button type="button" id="testRefineLocal">Test local model</button>
+          <small id="refineLocalStatus" class="key-status"></small>
+        </div>
+      </div>
+
+      <p class="card-note" id="refineOffNote" hidden>AI clean-up is off. Dictation uses basic punctuation (or Raw mode). Command Mode requires Groq Cloud or a local model.</p>
+    </section>
+
+    <section class="settings-card" id="groqAccountCard">
+      <div class="card-head">
+        <h2>Groq API key</h2>
+        <p class="card-sub">Shared by Groq Cloud speech-to-text and Groq Cloud text refinement.</p>
+      </div>
+      <div class="set-grid">
+        <div class="f full">
+          <div class="inline-field">
+            <input id="groqKey" type="password" autocomplete="off" placeholder="Enter gsk_… key" aria-label="Groq API key">
+            <button type="button" id="saveGroqKey">Save</button>
+            <button type="button" id="clearGroqKey">Clear</button>
+          </div>
+          <small id="keyStatus" class="key-status"></small>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="card-head"><h2>Input &amp; behaviour</h2></div>
+      <div class="set-grid">
+        <div class="f">
+          <label for="keyCap">Talk key</label>
+          <button type="button" id="keyCap"></button>
+          <small>Click, then press a key or combo. Esc cancels recording.</small>
+          <small id="modOnlyHint" class="hint-warn" hidden>Modifier-only combos pass through to Windows (Alt may open menus).</small>
+        </div>
+        <label class="f">Microphone
+          <div class="inline-field">
+            <select id="micSel"><option value="">System default</option></select>
+            <button type="button" id="micRef" title="Refresh microphones">Refresh</button>
+          </div>
+        </label>
+        <div class="full tog-list">
+          <label class="tog"><input type="checkbox" id="hands"><span>Hands-free mode <small>Quick-tap talk key to lock recording; hold to talk</small></span></label>
+          <label class="tog"><input type="checkbox" id="autoPaste"><span>Auto-paste into active app</span></label>
+          <label class="tog"><input type="checkbox" id="restoreClipboard"><span>Restore previous clipboard after pasting</span></label>
+          <label class="tog"><input type="checkbox" id="notify"><span>Show paste notification</span></label>
+          <label class="tog"><input type="checkbox" id="soundCues"><span>Play audio cues on start, stop, and cancel</span></label>
+          <label class="tog"><input type="checkbox" id="autostart"><span>Launch minimized on Windows startup</span></label>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="card-head"><h2>Usage</h2></div>
+      <div class="usage" id="usageSet">
+        <div class="ur"><span>Last hour</span><div class="bar"><i id="shBar"></i></div><em id="shTxt"></em></div>
+        <div class="ur"><span>Last 24 hours</span><div class="bar"><i id="sdBar"></i></div><em id="sdTxt"></em></div>
+        <div class="ustats" id="ustats"></div>
+        <small>Rolling Groq audio window (free tier: 7,200 s/hr, 28,800 s/day).</small>
+      </div>
+    </section>
+
+    <details class="settings-card diagnostics">
+      <summary>Tools &amp; diagnostics</summary>
+      <div class="btnrow">
+        <button type="button" id="openDir">Open data folder</button>
+        <button type="button" id="testPaste">Test paste in 3s</button>
+      </div>
+      <pre id="dbg" class="mute small">Nothing logged yet.</pre>
+    </details>
+  </div>
+</section>
+</main>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
