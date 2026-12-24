@@ -102,11 +102,9 @@ test('extractVoiceCommands and restoreLineBreakTokens preserve newlines and ente
 test('buildPolishPrompts and buildCommandPrompts separate system and user content', () => {
   const polish = buildPolishPrompts(
     { mode: 'email', custom: '', aiClean: true },
-    [{ from: 'zflow', to: 'ZFlow' }],
     'say hi to [[SNIP_0]]',
   );
   assert.equal(polish.large, true);
-  assert.doesNotMatch(polish.systemPrompt, /ZFlow/);
   assert.equal(polish.userContent, 'say hi to [[SNIP_0]]');
 
   const cmd = buildCommandPrompts('Make formal', 'yo what is up');

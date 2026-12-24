@@ -211,7 +211,7 @@ export function shouldUseAiCleanup(cfg, text) {
   return true;
 }
 
-export function buildPolishPrompts(cfg, _dict, text) {
+export function buildPolishPrompts(cfg, text) {
   const mode = MODES.find((m) => m.id === cfg.mode);
   const instruction = cfg.mode === 'custom' ? cfg.custom : (mode?.p ?? MODES[0].p);
   const systemPrompt = [

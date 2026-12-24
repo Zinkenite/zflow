@@ -310,6 +310,11 @@ impl HookContext {
         for action in actions {
             match action {
                 Action::StartCapture { manual } => {
+                    if let Ok(guard) = self.overlay.lock() {
+                        if let Some(overlay) = guard.as_ref() {
+                            overlay.set_phase(OverlayPhase::Rec);
+                        }
+                    }
                     let level_events = self.events.clone();
                     let level_overlay = Arc::clone(&self.overlay);
                     let on_level = Arc::new(move |level: u8| {
@@ -329,11 +334,6 @@ impl HookContext {
                             if let Some(warn) = warning {
                                 let _ = self.events.send(format!("warn {warn}"));
                             }
-                            if let Ok(guard) = self.overlay.lock() {
-                                if let Some(overlay) = guard.as_ref() {
-                                    overlay.set_phase(OverlayPhase::Rec);
-                                }
-                            }
                             let _ = self
                                 .events
                                 .send(if manual { "DOWN manual" } else { "DOWN" }.into());
@@ -341,6 +341,11 @@ impl HookContext {
                         Err(err) => {
                             if let Ok(mut m) = self.machine.lock() {
                                 m.mode = CaptureMode::Idle;
+                            }
+                            if let Ok(guard) = self.overlay.lock() {
+                                if let Some(overlay) = guard.as_ref() {
+                                    overlay.set_phase(OverlayPhase::Idle);
+                                }
                             }
                             let _ = self.events.send(format!("recorderr {err}"));
                         }

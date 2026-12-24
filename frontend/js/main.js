@@ -431,7 +431,6 @@ async function runRefineTest(statusSelector, buttonSelector) {
     const result = await callPolish(
       buildPolishPrompts(
         { ...st.cfg, mode: 'clean', aiClean: true },
-        st.dict,
         'um hello world this is a quick test',
       ),
       { throwOnError: true },
@@ -1143,7 +1142,7 @@ async function finishDictation(raw, secs) {
       out = c.mode === 'raw' ? working : basicCleanup(working);
     } else {
       setStateLabel('Polishing…');
-      const polished = await callPolish(buildPolishPrompts(c, st.dict, working));
+      const polished = await callPolish(buildPolishPrompts(c, working));
       out = polished === null ? basicCleanup(working) : applyDictionary(polished, st.dict);
     }
     out = restoreSnippets(out, protectedSnips.tokens);
@@ -1205,6 +1204,6 @@ $('#testPaste').onclick = () => {
   renderRecent();
   setUiPhase('idle', { syncOverlay: true });
   updateStatus();
-  invoke('start_overlay').catch((err) => log(`Overlay unavailable: ${err}`));
+  await invoke('start_overlay').catch((err) => log(`Overlay unavailable: ${err}`));
   await startWatcher();
 })();

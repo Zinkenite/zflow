@@ -31,8 +31,11 @@
 # Run in development mode
 cargo tauri dev
 
-# Build the Windows NSIS installer
-cargo tauri build
+# Build the standalone executable only
+.\build.ps1
+
+# Build the executable and the Windows NSIS installer
+.\build.ps1 -Installer
 ```
 
 ## Testing
