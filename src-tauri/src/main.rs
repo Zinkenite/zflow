@@ -4,6 +4,7 @@ mod audio;
 mod input;
 mod local_ai;
 mod overlay;
+mod updater;
 mod watcher;
 
 use audio::{AudioController, CapturedAudio, CueKind, MicDevice};
@@ -14,16 +15,16 @@ use std::{
     process::Command,
     sync::{atomic::AtomicU64, Arc, Mutex},
 };
-use tauri::{ipc::Channel, Manager, State};
+use tauri::{ipc::Channel, Emitter, Manager, State};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use watcher::{WatcherEvent, WatcherHandle};
 
 type Result<T> = std::result::Result<T, String>;
 
-struct Desktop {
-    watcher: Mutex<Option<WatcherHandle>>,
-    overlay: Arc<Mutex<Option<OverlayHandle>>>,
+pub(crate) struct Desktop {
+    pub(crate) watcher: Mutex<Option<WatcherHandle>>,
+    pub(crate) overlay: Arc<Mutex<Option<OverlayHandle>>>,
     audio: AudioController,
     clips: Arc<Mutex<HashMap<u64, CapturedAudio>>>,
     next_clip_id: Arc<AtomicU64>,
@@ -286,6 +287,8 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::PendingUpdate::default())
         .setup(move |app| {
             let data = app.path().home_dir()?.join(".zflow");
             std::fs::create_dir_all(&data)?;
@@ -316,8 +319,15 @@ fn main() {
 
             let open =
                 tauri::menu::MenuItem::with_id(app, "open", "Open ZFlow", true, None::<&str>)?;
+            let check_updates = tauri::menu::MenuItem::with_id(
+                app,
+                "check_updates",
+                "Check for Updates",
+                true,
+                None::<&str>,
+            )?;
             let quit = tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = tauri::menu::Menu::with_items(app, &[&open, &quit])?;
+            let menu = tauri::menu::Menu::with_items(app, &[&open, &check_updates, &quit])?;
             tauri::tray::TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()
@@ -329,6 +339,10 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show(app),
+                    "check_updates" => {
+                        show(app);
+                        let _ = app.emit("zflow://check-updates", ());
+                    }
                     "quit" => {
                         let state = app.state::<Desktop>();
                         if let Ok(mut watcher) = state.watcher.lock() {
@@ -384,7 +398,11 @@ fn main() {
             notify_paste,
             play_cue,
             get_autostart,
-            set_autostart
+            set_autostart,
+            updater::get_app_version,
+            updater::check_for_update,
+            updater::install_update,
+            updater::notify_update_available
         ])
         .run(tauri::generate_context!())
         .expect("ZFlow failed to start");

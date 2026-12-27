@@ -28,12 +28,13 @@
       <button data-v="snips">Snippets</button>
     </div>
     <div class="nav-group nav-bottom">
-      <button data-v="settings">Settings</button>
+      <button data-v="settings" class="nav-item"><span>Settings</span><span class="nav-dot" id="settingsUpdateDot" hidden aria-hidden="true"></span></button>
     </div>
   </nav>
   <div class="foot"><span class="dot" id="engDot"></span><span id="engLbl">Checking…</span></div>
 </aside>
 <main id="main" data-view="home">
+<div id="updateBanner"></div>
 <div id="banner"></div>
 
 <section class="view on" id="v-home">
@@ -189,6 +190,39 @@
       <div class="card-head"><h2>Usage</h2></div>
       <div class="usage" id="usageSet">
         <div class="ustats" id="ustats"></div>
+      </div>
+    </section>
+
+    <section class="settings-card" id="updateCard">
+      <div class="card-head card-head-split">
+        <div>
+          <h2>Updates</h2>
+          <p class="card-sub" id="appVersion">Current version: —</p>
+        </div>
+        <button type="button" id="checkUpdates">Check for updates</button>
+      </div>
+      <div class="update-body">
+        <small id="updateStatus" class="key-status"></small>
+        <div class="update-panel" id="updatePanel" hidden>
+          <div class="update-meta">
+            <span class="update-version-badge" id="updateVersionBadge"></span>
+            <small class="mute" id="updateDate" hidden></small>
+          </div>
+          <pre class="update-notes" id="updateNotes" hidden></pre>
+          <div class="update-progress" id="updateProgress" hidden>
+            <div class="update-progress-bar">
+              <div class="update-progress-fill" id="updateProgressFill"></div>
+            </div>
+            <small class="update-progress-text" id="updateProgressText"></small>
+          </div>
+          <div class="card-actions">
+            <button type="button" id="installUpdate" class="btn-primary">Update &amp; restart</button>
+            <button type="button" id="skipUpdate">Skip this version</button>
+          </div>
+        </div>
+        <div class="tog-list">
+          <label class="tog"><input type="checkbox" id="autoCheckUpdates"><span>Automatically check for updates on launch</span></label>
+        </div>
       </div>
     </section>
 

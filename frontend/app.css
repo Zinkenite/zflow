@@ -339,6 +339,9 @@ main[data-view="snips"]::-webkit-scrollbar,
 .nav-group + .nav-group { border-top: 1px solid var(--line); padding-top: 11px; }
 .nav-bottom { margin-top: auto; }
 .nav button { text-align: left; background: transparent; border-color: transparent; color: var(--muted); }
+.nav button.nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nav-dot { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--purple); box-shadow: 0 0 0 3px rgba(189, 147, 249, 0.22); }
+.nav-dot[hidden] { display: none; }
 .nav button:hover { color: var(--text); background: var(--panel); }
 .nav button[aria-current=page] { background: #31293f; border-color: #4a3a60; color: var(--purple); font-weight: 650; }
 .foot { display: flex; gap: 8px; align-items: center; padding: 12px 5px 1px; color: var(--muted); font-size: 11px; }
@@ -352,7 +355,7 @@ main {
   overflow-x: hidden;
   padding: clamp(18px, 2.6vw, 32px) clamp(18px, 3.5vw, 44px);
 }
-#banner, .view { max-width: 1060px; margin-inline: auto; }
+#banner, #updateBanner, .view { max-width: 1060px; margin-inline: auto; }
 .view { display: none; }
 .view.on { display: block; animation: viewFadeIn 140ms ease-out; }
 #v-home .head { margin-bottom: 14px; }
@@ -366,6 +369,88 @@ main {
 .banner p { flex: 1 1 260px; }
 .banner button, .add button { border-color: var(--purple); color: var(--purple); background: var(--inset); }
 .banner button:hover, .add button:hover { background: #413455; }
+.banner-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.banner .banner-dismiss {
+  min-width: 30px;
+  padding: 5px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.banner .banner-dismiss:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); border-color: transparent; }
+.banner-update-copy { flex: 1 1 260px; display: grid; gap: 6px; }
+.banner-progress { margin-top: 2px; }
+
+.btn-primary,
+.banner .btn-primary {
+  background: var(--purple);
+  color: var(--inset);
+  border-color: transparent;
+  font-weight: 700;
+}
+.btn-primary:not(:disabled):hover,
+.banner .btn-primary:not(:disabled):hover {
+  background: #d7bcff;
+  border-color: transparent;
+  color: var(--inset);
+}
+
+.update-body { display: grid; gap: 12px; }
+.update-panel {
+  display: grid;
+  gap: 12px;
+  padding: 13px 14px;
+  border: 1px solid #594675;
+  border-radius: 9px;
+  background: #252233;
+}
+.update-panel[hidden] { display: none; }
+.update-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.update-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #383049;
+  border: 1px solid #8d6abd;
+  color: var(--purple);
+  font-size: 12px;
+  font-weight: 650;
+}
+.update-notes {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--inset);
+  color: var(--muted);
+  font: 12px/1.55 "JetBrains Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.update-notes[hidden] { display: none; }
+.update-progress { display: grid; gap: 6px; }
+.update-progress[hidden] { display: none; }
+.update-progress-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--purple);
+  transition: width 160ms ease;
+}
+.update-progress-fill.indeterminate {
+  animation: updateIndeterminate 1.2s ease-in-out infinite;
+}
+.update-progress-text { color: var(--muted); }
 
 .console {
   background: var(--panel);
@@ -683,6 +768,10 @@ code { font: inherit; background: var(--inset); border: 1px solid var(--line); b
 @keyframes statePulseBusy {
   0%, 100% { opacity: 0.45; }
   50% { opacity: 1; }
+}
+@keyframes updateIndeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
 }
 
 @media (max-width: 710px) {

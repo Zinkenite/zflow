@@ -24,6 +24,10 @@ fn main() {
             "play_cue",
             "get_autostart",
             "set_autostart",
+            "get_app_version",
+            "check_for_update",
+            "install_update",
+            "notify_update_available",
         ]),
     ))
     .expect("failed to build Tauri context");

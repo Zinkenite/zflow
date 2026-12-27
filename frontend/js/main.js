@@ -3,10 +3,12 @@ import { initHistory } from './history.js';
 import { keyName, vkOf } from './keys.js';
 import { createPipeline, isRefinementReady, isSttReady } from './pipeline.js';
 import { initSettings } from './settings.js';
-import { getState, loadState, saveState } from './state.js';
+import { flushStateSave, getState, loadState, saveState } from './state.js';
+import { initUpdater } from './updater.js';
 import { WaveformCanvas } from './waveform.js';
 
 const { invoke, Channel } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 const LOG = [];
 const waveform = new WaveformCanvas($('#wave'));
@@ -55,6 +57,7 @@ function playCue(kind) {
 /* ---------- Navigation & Window Chrome ---------- */
 
 let historyView = null;
+let updaterView = null;
 
 function openView(name) {
   const target = $(`[data-v="${name}"]`);
@@ -67,6 +70,7 @@ function openView(name) {
   main.dataset.view = name;
   main.scrollTo(0, 0);
   updateBanner();
+  if (updaterView) updaterView.renderBanner();
   if (name === 'history' && historyView) historyView.renderHistory();
   waveform.draw();
 }
@@ -172,6 +176,7 @@ function setUiPhase(nextPhase, { syncOverlay = false } = {}) {
         : '',
   );
   updateTalkButton();
+  if (updaterView) updaterView.syncBusyState();
   waveform.setPhase(nextPhase);
   const busy = nextPhase === 'busy';
   indicatorQueue = indicatorQueue
@@ -220,6 +225,18 @@ const settingsView = initSettings({
   startWatcher,
   stopWatcherForBind,
   canStartKeyBind: () => phase === 'idle' && !manualPending,
+});
+
+updaterView = initUpdater({
+  invoke,
+  Channel,
+  listen,
+  getState,
+  persist,
+  flushStateSave,
+  log,
+  openView,
+  canInstallUpdate: () => phase === 'idle' && !manualPending,
 });
 
 /* ---------- Watcher IPC ---------- */
@@ -390,6 +407,7 @@ $('#testPaste').onclick = () => {
   }
   await settingsView.refreshMics();
   settingsView.bindSettings();
+  updaterView.bindUI();
   settingsView.showKey();
   settingsView.renderChips();
   settingsView.renderRows();
