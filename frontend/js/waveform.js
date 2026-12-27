@@ -1,8 +1,24 @@
+const LUT_SIZE = 256;
+const LEVEL_LUT = new Float32Array(LUT_SIZE);
+const COLOR_LUT = new Array(LUT_SIZE);
+
+for (let i = 0; i < LUT_SIZE; i += 1) {
+  const raw = i / (LUT_SIZE - 1);
+  const level = Math.min(1, Math.pow(raw, 0.72) * 1.25);
+  LEVEL_LUT[i] = level;
+  const pinkT = Math.pow(Math.max(0, Math.min(1, (level - 0.22) / 0.78)), 1.15);
+  const r = Math.round(0xbd + (0xff - 0xbd) * pinkT);
+  const g = Math.round(0x93 + (0x79 - 0x93) * pinkT);
+  const b = Math.round(0xf9 + (0xc6 - 0xf9) * pinkT);
+  COLOR_LUT[i] = `rgb(${r}, ${g}, ${b})`;
+}
+
 export class WaveformCanvas {
   constructor(canvas) {
     this.canvas = canvas;
-    this.samples = new Array(180).fill(0);
-    this.displaySamples = new Array(180).fill(0);
+    this.ctx = canvas.getContext('2d');
+    this.samples = new Float32Array(180);
+    this.displaySamples = new Float32Array(180);
     this.index = 0;
     this.phase = 'idle';
     this.rafId = null;
@@ -53,11 +69,12 @@ export class WaveformCanvas {
       this.elapsed += dt;
 
       if (this.isListening()) {
+        const upK = 1 - Math.exp(-55 * dt);
+        const downK = 1 - Math.exp(-22 * dt);
         for (let i = 0; i < this.samples.length; i += 1) {
           const target = this.samples[i];
           const current = this.displaySamples[i];
-          const rate = target > current ? 55 : 22;
-          this.displaySamples[i] = current + (target - current) * (1 - Math.exp(-rate * dt));
+          this.displaySamples[i] = current + (target - current) * (target > current ? upK : downK);
         }
       }
 
@@ -80,6 +97,8 @@ export class WaveformCanvas {
   }
 
   draw() {
+    const ctx = this.ctx;
+    if (!ctx) return;
     const width = this.canvas.clientWidth;
     const height = this.canvas.clientHeight;
     if (!width || !height) return;
@@ -92,7 +111,6 @@ export class WaveformCanvas {
       this.canvas.height = pixelHeight;
     }
 
-    const ctx = this.canvas.getContext('2d');
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
@@ -114,20 +132,24 @@ export class WaveformCanvas {
     }
 
     const listening = this.isListening();
-    for (let i = 0; i < count; i += 1) {
-      const idx = (this.index + this.samples.length - count + i) % this.samples.length;
-      const raw = listening ? this.displaySamples[idx] : 0;
-      const level = listening ? Math.min(1, Math.pow(raw, 0.72) * 1.25) : 0;
-      if (listening) {
-        const pinkT = Math.pow(Math.max(0, Math.min(1, (level - 0.22) / 0.78)), 1.15);
-        const r = Math.round(0xbd + (0xff - 0xbd) * pinkT);
-        const g = Math.round(0x93 + (0x79 - 0x93) * pinkT);
-        const b = Math.round(0xf9 + (0xc6 - 0xf9) * pinkT);
-        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
-      } else {
-        ctx.fillStyle = '#6272a4';
+    if (!listening) {
+      ctx.fillStyle = '#6272a4';
+      const y = (height - 3) / 2;
+      for (let i = 0; i < count; i += 1) {
+        ctx.beginPath();
+        ctx.roundRect(offset + i * 7, y, 4, 3, 2);
+        ctx.fill();
       }
-      const barHeight = 3 + level * (height - 12);
+      return;
+    }
+
+    const usableHeight = height - 12;
+    const len = this.samples.length;
+    for (let i = 0; i < count; i += 1) {
+      const idx = (this.index + len - count + i) % len;
+      const lutIdx = Math.min(LUT_SIZE - 1, Math.max(0, (this.displaySamples[idx] * (LUT_SIZE - 1) + 0.5) | 0));
+      ctx.fillStyle = COLOR_LUT[lutIdx];
+      const barHeight = 3 + LEVEL_LUT[lutIdx] * usableHeight;
       ctx.beginPath();
       ctx.roundRect(offset + i * 7, (height - barHeight) / 2, 4, barHeight, 2);
       ctx.fill();

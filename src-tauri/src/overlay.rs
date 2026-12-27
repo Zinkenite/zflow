@@ -9,7 +9,7 @@ use windows::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
             GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA,
             AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-            HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -108,7 +108,6 @@ struct OverlayState {
     busy_amount: f32,
     bars: [f32; 9],
     level_history: [f32; 5],
-    latest_level: f32,
     elapsed_secs: f32,
     last_frame: Option<Instant>,
     hwnd: isize,
@@ -135,7 +134,6 @@ impl Default for OverlayState {
             busy_amount: 0.0,
             bars: [0.0; 9],
             level_history: [0.0; 5],
-            latest_level: 0.0,
             elapsed_secs: 0.0,
             last_frame: None,
             hwnd: 0,
@@ -326,7 +324,6 @@ impl OverlayHandle {
             }
             st.phase = phase;
             if !matches!(phase, OverlayPhase::Rec | OverlayPhase::Locked) {
-                st.latest_level = 0.0;
                 st.level_history = [0.0; 5];
             }
             st.hwnd
@@ -348,7 +345,6 @@ impl OverlayHandle {
     pub fn push_level(&self, level: u8) {
         if let Ok(mut st) = self.state.lock() {
             let norm = (f32::from(level) / 255.0).clamp(0.0, 1.0);
-            st.latest_level = norm;
             st.level_history.rotate_right(1);
             st.level_history[0] = norm;
         }
@@ -374,9 +370,79 @@ impl Drop for OverlayHandle {
     }
 }
 
-// Per-window state pointer stored inside thread-local to keep WndProc minimal and safe.
+/// Persistent off-screen GDI DIBSection reused across frames on the overlay thread
+/// (only recreated when monitor DPI/dimensions change).
+struct LayerSurface {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl LayerSurface {
+    fn create(screen_dc: HDC, width: i32, height: i32) -> Option<Self> {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(bitmap) =
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let old_bitmap = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+            Some(Self {
+                mem_dc,
+                bitmap,
+                old_bitmap,
+                bits: bits.cast::<u8>(),
+                width,
+                height,
+            })
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize) }
+    }
+}
+
+impl Drop for LayerSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_bitmap);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+// Per-window state and persistent DIB surface stored inside thread-locals on the overlay Win32 thread.
 thread_local! {
     static THREAD_STATE: std::cell::RefCell<Option<Arc<Mutex<OverlayState>>>> = const { std::cell::RefCell::new(None) };
+    static THREAD_SURFACE: std::cell::RefCell<Option<LayerSurface>> = const { std::cell::RefCell::new(None) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut OverlayState) -> R) -> Option<R> {
@@ -418,6 +484,7 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
+#[inline]
 fn capsule_sdf(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, radius: f32) -> f32 {
     let pax = px - ax;
     let pay = py - ay;
@@ -430,6 +497,7 @@ fn capsule_sdf(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, radius: f32
     (dx * dx + dy * dy).sqrt() - radius
 }
 
+#[inline]
 fn rounded_box_sdf(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let qx = px.abs() - bx + r;
     let qy = py.abs() - by + r;
@@ -438,36 +506,64 @@ fn rounded_box_sdf(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
+#[inline]
 fn smoothstep_alpha(dist: f32) -> f32 {
     (0.5 - dist).clamp(0.0, 1.0)
 }
 
-fn blend_pixel(dst: &mut [u8], r: f32, g: f32, b: f32, a: f32) {
+/// Blends a straight-alpha RGB color over a premultiplied BGRA pixel in-place.
+#[inline]
+fn blend_pixel_bgra(dst: &mut [u8], r: f32, g: f32, b: f32, a: f32) {
     if a <= 0.0 {
         return;
     }
     let inv = 1.0 - a;
-    let da = f32::from(dst[3]) / 255.0;
-    let dr = f32::from(dst[0]) / 255.0;
+    let db = f32::from(dst[0]) / 255.0;
     let dg = f32::from(dst[1]) / 255.0;
-    let db = f32::from(dst[2]) / 255.0;
+    let dr = f32::from(dst[2]) / 255.0;
+    let da = f32::from(dst[3]) / 255.0;
 
     let out_a = (a + da * inv).clamp(0.0, 1.0);
-    let out_r = (r * a + dr * inv).clamp(0.0, out_a);
-    let out_g = (g * a + dg * inv).clamp(0.0, out_a);
     let out_b = (b * a + db * inv).clamp(0.0, out_a);
+    let out_g = (g * a + dg * inv).clamp(0.0, out_a);
+    let out_r = (r * a + dr * inv).clamp(0.0, out_a);
 
-    dst[0] = (out_r * 255.0).round() as u8;
+    dst[0] = (out_b * 255.0).round() as u8;
     dst[1] = (out_g * 255.0).round() as u8;
-    dst[2] = (out_b * 255.0).round() as u8;
+    dst[2] = (out_r * 255.0).round() as u8;
     dst[3] = (out_a * 255.0).round() as u8;
 }
 
-/// Renders the floating dictation pill into premultiplied RGBA bytes (`width * height * 4`).
-pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFrame) -> Vec<u8> {
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
+#[derive(Clone, Copy)]
+struct BarGeom {
+    cx: f32,
+    half_len: f32,
+    alpha_mul: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+#[derive(Clone, Copy)]
+struct DotGeom {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    alpha_mul: f32,
+}
+
+/// Renders the floating dictation pill directly into premultiplied BGRA bytes (`width * height * 4`),
+/// with all per-bar and per-dot geometry hoisted out of the pixel loops.
+pub fn render_pill_bgra_into(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+    frame: &PillFrame,
+) {
+    pixels.fill(0);
     if width == 0 || height == 0 || frame.alpha <= 0.001 {
-        return pixels;
+        return;
     }
 
     let dpi = dpi_scale.max(0.5);
@@ -480,7 +576,6 @@ pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFra
     let center_x = CANVAS_WIDTH * 0.5;
     let center_y = PILL_REST_CY + frame.offset_y;
 
-    // Solid Dracula palette (no purple-to-pink color gradients).
     let bg = (0x26 as f32 / 255.0, 0x28 as f32 / 255.0, 0x34 as f32 / 255.0);
     let border_base = (0x4a as f32 / 255.0, 0x4d as f32 / 255.0, 0x66 as f32 / 255.0);
     let purple = (0xbd as f32 / 255.0, 0x93 as f32 / 255.0, 0xf9 as f32 / 255.0);
@@ -499,32 +594,85 @@ pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFra
     let bars_shift_x = 11.0 * frame.lock_amount.clamp(0.0, 1.0);
     let busy_t = frame.elapsed_secs * 5.2;
 
+    // Precompute bar geometry & colors once per frame instead of per pixel.
+    let mut bar_geoms = [BarGeom {
+        cx: 0.0,
+        half_len: 0.0,
+        alpha_mul: 0.0,
+        r: purple.0,
+        g: purple.1,
+        b: purple.2,
+    }; 9];
+    if rec_alpha > 0.01 {
+        for (i, (&lvl, out)) in frame.bars.iter().zip(bar_geoms.iter_mut()).enumerate() {
+            let dist_center = ((i as f32) - 4.0).abs() / 4.0;
+            let clamped = lvl.clamp(0.0, 1.0);
+            let pink_t = ((clamped - 0.22) / 0.78).clamp(0.0, 1.0).powf(1.15);
+            *out = BarGeom {
+                cx: bars_shift_x + ((i as f32) - 4.0) * 7.5,
+                half_len: 1.4 + clamped * (8.4 - 1.8 * dist_center),
+                alpha_mul: (0.62 + 0.38 * clamped) * rec_alpha,
+                r: purple.0 + (pink.0 - purple.0) * pink_t,
+                g: purple.1 + (pink.1 - purple.1) * pink_t,
+                b: purple.2 + (pink.2 - purple.2) * pink_t,
+            };
+        }
+    }
+
+    // Precompute busy dot positions once per frame instead of per pixel.
+    let mut dot_geoms = [DotGeom {
+        cx: 0.0,
+        cy: 0.0,
+        radius: 0.0,
+        alpha_mul: 0.0,
+    }; 3];
+    if busy_alpha > 0.01 {
+        for (i, out) in dot_geoms.iter_mut().enumerate() {
+            let phase_shift = busy_t - (i as f32) * 1.05;
+            let wave = 0.5 + 0.5 * phase_shift.sin();
+            *out = DotGeom {
+                cx: ((i as f32) - 1.0) * 14.0,
+                cy: -2.2 * wave,
+                radius: 2.6 + 1.1 * wave,
+                alpha_mul: (0.45 + 0.55 * wave) * busy_alpha,
+            };
+        }
+    }
+
     let bound_x = half_w + 16.0;
     let bound_y = half_h + 18.0;
 
-    for y in 0..height {
+    let x_min = ((center_x - bound_x * s_anim) * dpi).floor().max(0.0) as u32;
+    let x_max = ((center_x + bound_x * s_anim) * dpi)
+        .ceil()
+        .clamp(0.0, width as f32) as u32;
+    let y_min = ((center_y - bound_y * s_anim) * dpi).floor().max(0.0) as u32;
+    let y_max = ((center_y + bound_y * s_anim) * dpi)
+        .ceil()
+        .clamp(0.0, height as f32) as u32;
+
+    let rim_band = 1.2 * px_scale;
+    let inv_rim_band = 1.0 / rim_band;
+
+    for y in y_min..y_max {
         let py = (y as f32 + 0.5) / dpi;
         let uy = (py - center_y) / s_anim;
-        if uy.abs() > bound_y {
-            continue;
-        }
-        for x in 0..width {
+        let row_base = (y * width) as usize;
+
+        for x in x_min..x_max {
             let px = (x as f32 + 0.5) / dpi;
             let ux = (px - center_x) / s_anim;
-            if ux.abs() > bound_x {
-                continue;
-            }
-            let idx = ((y * width + x) * 4) as usize;
+            let idx = (row_base + x as usize) * 4;
             let dst = &mut pixels[idx..idx + 4];
 
             // Grounded soft ambient drop shadow.
             let d_shadow = capsule_sdf(ux, uy - 3.0, -ax, 0.0, ax, 0.0, pill_r);
             if d_shadow < 14.0 {
                 let sd = d_shadow.max(0.0);
-                let norm = sd / 5.2;
+                let norm = sd * (1.0 / 5.2);
                 let shadow_a = 0.36 * (-(norm * norm)).exp() * frame.alpha;
                 if shadow_a > 0.002 {
-                    blend_pixel(dst, 0.0, 0.0, 0.0, shadow_a);
+                    blend_pixel_bgra(dst, 0.0, 0.0, 0.0, shadow_a);
                 }
             }
 
@@ -534,19 +682,19 @@ pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFra
                 continue;
             }
             let outer_a = pill_mask * frame.alpha;
-            blend_pixel(dst, bg.0, bg.1, bg.2, outer_a * 0.97);
+            blend_pixel_bgra(dst, bg.0, bg.1, bg.2, outer_a * 0.97);
 
             // Subtle 1px top inner edge rim for elevation depth.
             let inner_dist = d_pill + px_scale;
-            if uy < 0.0 && inner_dist < 0.0 && inner_dist > -1.2 * px_scale {
+            if uy < 0.0 && inner_dist < 0.0 && inner_dist > -rim_band {
                 let top_fade = (-uy / half_h).clamp(0.0, 1.0);
-                let band_fade = 1.0 - (-inner_dist / (1.2 * px_scale)).clamp(0.0, 1.0);
-                blend_pixel(dst, 1.0, 1.0, 1.0, outer_a * 0.07 * top_fade * band_fade);
+                let band_fade = 1.0 - (-inner_dist * inv_rim_band).clamp(0.0, 1.0);
+                blend_pixel_bgra(dst, 1.0, 1.0, 1.0, outer_a * 0.07 * top_fade * band_fade);
             }
 
             let border_a = outer_a * (1.0 - smoothstep_alpha(inner_dist));
             if border_a > 0.0 {
-                blend_pixel(dst, border_r, border_g, border_b, border_a * 0.95);
+                blend_pixel_bgra(dst, border_r, border_g, border_b, border_a * 0.95);
             }
 
             // Padlock icon (solid Dracula purple).
@@ -563,54 +711,53 @@ pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFra
                     let d_lock = d_body.min(d_shackle) * lock_scale * px_scale;
                     let icon_a = smoothstep_alpha(d_lock) * lock_alpha * pill_mask;
                     if icon_a > 0.0 {
-                        blend_pixel(dst, purple.0, purple.1, purple.2, icon_a);
+                        blend_pixel_bgra(dst, purple.0, purple.1, purple.2, icon_a);
                     }
                 }
             }
 
             // Recording waveform bars (Dracula purple -> pink gradient by intensity).
             if rec_alpha > 0.01 {
-                for (i, &lvl) in frame.bars.iter().enumerate() {
-                    let dist_center = ((i as f32) - 4.0).abs() / 4.0;
-                    let clamped = lvl.clamp(0.0, 1.0);
-                    let half_len = 1.4 + clamped * (8.4 - 1.8 * dist_center);
-                    let cx = bars_shift_x + ((i as f32) - 4.0) * 7.5;
-                    if (ux - cx).abs() > 3.0 {
+                for bar in &bar_geoms {
+                    if (ux - bar.cx).abs() > 3.0 {
                         continue;
                     }
-                    let d_bar = capsule_sdf(ux, uy, cx, -half_len, cx, half_len, 1.65) * px_scale;
-                    let bar_a =
-                        smoothstep_alpha(d_bar) * (0.62 + 0.38 * clamped) * rec_alpha * pill_mask;
+                    let d_bar =
+                        capsule_sdf(ux, uy, bar.cx, -bar.half_len, bar.cx, bar.half_len, 1.65)
+                            * px_scale;
+                    let bar_a = smoothstep_alpha(d_bar) * bar.alpha_mul * pill_mask;
                     if bar_a > 0.0 {
-                        let pink_t = ((clamped - 0.22) / 0.78).clamp(0.0, 1.0).powf(1.15);
-                        let br = purple.0 + (pink.0 - purple.0) * pink_t;
-                        let bg_c = purple.1 + (pink.1 - purple.1) * pink_t;
-                        let bb = purple.2 + (pink.2 - purple.2) * pink_t;
-                        blend_pixel(dst, br, bg_c, bb, bar_a);
+                        blend_pixel_bgra(dst, bar.r, bar.g, bar.b, bar_a);
                     }
                 }
             }
 
             // Processing dots (solid Dracula purple, no gradient).
             if busy_alpha > 0.01 {
-                for i in 0..3 {
-                    let cx = ((i as f32) - 1.0) * 14.0;
-                    if (ux - cx).abs() > 5.0 {
+                for dot in &dot_geoms {
+                    if (ux - dot.cx).abs() > 5.0 {
                         continue;
                     }
-                    let phase_shift = busy_t - (i as f32) * 1.05;
-                    let wave = 0.5 + 0.5 * phase_shift.sin();
-                    let cy = -2.2 * wave;
-                    let radius = 2.6 + 1.1 * wave;
-                    let d_dot = capsule_sdf(ux, uy, cx, cy, cx, cy, radius) * px_scale;
-                    let dot_a =
-                        smoothstep_alpha(d_dot) * (0.45 + 0.55 * wave) * busy_alpha * pill_mask;
+                    let dx = ux - dot.cx;
+                    let dy = uy - dot.cy;
+                    let d_dot = ((dx * dx + dy * dy).sqrt() - dot.radius) * px_scale;
+                    let dot_a = smoothstep_alpha(d_dot) * dot.alpha_mul * pill_mask;
                     if dot_a > 0.0 {
-                        blend_pixel(dst, purple.0, purple.1, purple.2, dot_a);
+                        blend_pixel_bgra(dst, purple.0, purple.1, purple.2, dot_a);
                     }
                 }
             }
         }
+    }
+}
+
+/// Renders the floating dictation pill into premultiplied RGBA bytes (`width * height * 4`).
+#[cfg(test)]
+pub fn render_pill_rgba(width: u32, height: u32, dpi_scale: f32, frame: &PillFrame) -> Vec<u8> {
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    render_pill_bgra_into(&mut pixels, width, height, dpi_scale, frame);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
     pixels
 }
@@ -619,65 +766,43 @@ fn present_frame(hwnd: HWND, state: &OverlayState) {
     let w = state.width.max(1);
     let h = state.height.max(1);
     let frame = state.frame();
-    let rgba = render_pill_rgba(w as u32, h as u32, state.scale, &frame);
 
     unsafe {
         let screen_dc = GetDC(None);
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        if let Ok(bitmap) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-        {
-            if !bits.is_null() {
-                let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
-                // Convert premultiplied RGBA -> premultiplied BGRA for Windows layered windows.
-                for (d, s) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(rgba.as_chunks::<4>().0.iter())
-                {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                }
-            }
-            let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-            let size = SIZE { cx: w, cy: h };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
+        THREAD_SURFACE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_recreate = match slot.as_ref() {
+                Some(s) => s.width != w || s.height != h,
+                None => true,
             };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                Some(screen_dc),
-                None,
-                Some(&size),
-                Some(mem_dc),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        }
-        let _ = DeleteDC(mem_dc);
+            if needs_recreate {
+                *slot = LayerSurface::create(screen_dc, w, h);
+            }
+            if let Some(surface) = slot.as_mut() {
+                let dst = surface.pixels_mut();
+                render_pill_bgra_into(dst, w as u32, h as u32, state.scale, &frame);
+
+                let size = SIZE { cx: w, cy: h };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    Some(screen_dc),
+                    None,
+                    Some(&size),
+                    Some(surface.mem_dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            }
+        });
         ReleaseDC(None, screen_dc);
     }
 }
@@ -774,6 +899,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            THREAD_SURFACE.with(|cell| *cell.borrow_mut() = None);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -843,9 +969,8 @@ fn run_overlay_thread(
         if let Ok(mut st) = state.lock() {
             st.hwnd = 0;
         }
-        THREAD_STATE.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
+        THREAD_SURFACE.with(|cell| *cell.borrow_mut() = None);
+        THREAD_STATE.with(|cell| *cell.borrow_mut() = None);
     }
 }
 
@@ -931,7 +1056,10 @@ mod tests {
             2.0,
             &sample_frame(PILL_WIDTH_LOCKED, 1.0, 1.0, 1.0, 0.0),
         );
-        assert_eq!(hidpi.len(), ((CANVAS_WIDTH * 2.0) as usize) * ((CANVAS_HEIGHT * 2.0) as usize) * 4);
+        assert_eq!(
+            hidpi.len(),
+            ((CANVAS_WIDTH * 2.0) as usize) * ((CANVAS_HEIGHT * 2.0) as usize) * 4
+        );
         assert!(hidpi.iter().any(|&b| b > 0));
     }
 

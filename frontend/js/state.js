@@ -1,23 +1,20 @@
+import { normalizeDictionary, normalizeSnippets } from './text.js';
+
 const { invoke } = window.__TAURI__.core;
 
-export const DEFAULT_LOCAL_CMD =
-  'C:\\Storage\\zcode\\local_models\\bin\\whisper\\whisper-cli.exe -m "C:\\Storage\\zcode\\local_models\\ggml-large-v3-turbo-q5_0.bin" -f "{file}" -nt -np';
-export const DEFAULT_LOCAL_REFINE_MODEL_PATH =
-  'C:\\Storage\\zcode\\local_models\\qwen2.5-3b-instruct-q4_k_m.gguf';
-export const DEFAULT_LOCAL_REFINE_EXE =
-  'C:\\Storage\\zcode\\local_models\\bin\\llama\\llama-server.exe';
-export const DEFAULT_LOCAL_REFINE_URL = 'http://127.0.0.1:11434/v1';
-export const DEFAULT_LOCAL_REFINE_MODEL = 'qwen2.5:3b';
+export const DEFAULT_STT_URL = '';
+export const DEFAULT_STT_MODEL = '';
+export const DEFAULT_LOCAL_REFINE_URL = '';
+export const DEFAULT_LOCAL_REFINE_MODEL = '';
+
+const SAVE_DEBOUNCE_MS = 250;
 
 export function defaultState() {
   return {
     cfg: {
-      engine: 'local',
-      localCmd: DEFAULT_LOCAL_CMD,
+      sttUrl: DEFAULT_STT_URL,
+      sttModel: DEFAULT_STT_MODEL,
       refineEngine: 'local',
-      localRefineMode: 'gguf',
-      localRefineModelPath: DEFAULT_LOCAL_REFINE_MODEL_PATH,
-      localRefineExe: DEFAULT_LOCAL_REFINE_EXE,
       localRefineUrl: DEFAULT_LOCAL_REFINE_URL,
       localRefineModel: DEFAULT_LOCAL_REFINE_MODEL,
       holdKeys: ['ControlLeft', 'AltLeft'],
@@ -25,7 +22,6 @@ export function defaultState() {
       mode: 'clean',
       autoPaste: true,
       restoreClipboard: true,
-      aiClean: true,
       notify: false,
       soundCues: false,
       custom: 'Write like a confident founder: short sentences, no fluff.',
@@ -34,12 +30,7 @@ export function defaultState() {
       hands: true,
     },
     hist: [],
-    use: [],
-    dict: [
-      { from: 'claude code', to: 'Claude Code' },
-      { from: 'n eight n', to: 'n8n' },
-      { from: 'go high level', to: 'GoHighLevel' },
-    ],
+    dict: ['Claude Code', 'n8n', 'GoHighLevel'],
     snips: [
       {
         trigger: 'my booking link',
@@ -52,13 +43,21 @@ export function defaultState() {
 let state = defaultState();
 let saves = Promise.resolve();
 let storageReady = false;
+let saveTimer = null;
+let pendingErrorHandler = null;
 
 export function getState() {
   return state;
 }
 
-export function saveState(onError) {
+export function flushStateSave() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
   if (!storageReady) return;
+  const onError = pendingErrorHandler;
+  pendingErrorHandler = null;
   const snapshot = structuredClone(state);
   saves = saves
     .then(() => invoke('save_settings', { settings: snapshot }))
@@ -66,6 +65,24 @@ export function saveState(onError) {
       if (onError) onError(`Could not save settings: ${err}`);
     });
 }
+
+export function saveState(onError, { immediate = false } = {}) {
+  if (!storageReady) return;
+  pendingErrorHandler = onError ?? pendingErrorHandler;
+  if (immediate) {
+    flushStateSave();
+    return;
+  }
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushStateSave();
+  }, SAVE_DEBOUNCE_MS);
+}
+
+window.addEventListener('pagehide', () => {
+  if (saveTimer !== null) flushStateSave();
+});
 
 export async function loadState() {
   const defaults = defaultState();
@@ -76,20 +93,28 @@ export async function loadState() {
       ...data,
       cfg: { ...defaults.cfg, ...(data.cfg || {}) },
     };
+    if (!['local', 'off'].includes(state.cfg.refineEngine)) {
+      state.cfg.refineEngine = data.cfg?.aiClean === false ? 'off' : 'local';
+    }
     delete state.cfg.hotkey;
+    delete state.cfg.engine;
+    delete state.cfg.aiClean;
+    delete state.cfg.localCmd;
+    delete state.cfg.localRefineMode;
+    delete state.cfg.localRefineModelPath;
+    delete state.cfg.localRefineExe;
+    delete state.cfg.modelUnload;
+    delete state.use;
   }
-  state.cfg.engine = 'local';
   if (!['local', 'off'].includes(state.cfg.refineEngine)) {
-    state.cfg.refineEngine = state.cfg.aiClean === false ? 'off' : 'local';
+    state.cfg.refineEngine = 'local';
   }
-  state.cfg.aiClean = state.cfg.refineEngine !== 'off';
-  if (!['gguf', 'server'].includes(state.cfg.localRefineMode)) {
-    state.cfg.localRefineMode = 'gguf';
+  if (state.cfg.mode === 'raw') {
+    state.cfg.mode = 'clean';
   }
   if (!Array.isArray(state.hist)) state.hist = [];
-  if (!Array.isArray(state.dict)) state.dict = [];
-  if (!Array.isArray(state.snips)) state.snips = [];
-  if (!Array.isArray(state.use)) state.use = [];
+  state.dict = normalizeDictionary(state.dict);
+  state.snips = normalizeSnippets(state.snips);
   storageReady = true;
   return state;
 }
@@ -107,5 +132,5 @@ export function exportHistoryData() {
 
 export function clearHistory(onError) {
   state.hist = [];
-  saveState(onError);
+  saveState(onError, { immediate: true });
 }

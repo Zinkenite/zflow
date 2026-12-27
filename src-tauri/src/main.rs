@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
-mod local_ai;
 mod input;
+mod local_ai;
 mod overlay;
 mod watcher;
 
@@ -16,9 +16,8 @@ use std::{
 };
 use tauri::{ipc::Channel, Manager, State};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
-use watcher::WatcherHandle;
+use watcher::{WatcherEvent, WatcherHandle};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -28,34 +27,13 @@ struct Desktop {
     audio: AudioController,
     clips: Arc<Mutex<HashMap<u64, CapturedAudio>>>,
     next_clip_id: Arc<AtomicU64>,
-    local_llm: tokio::sync::Mutex<Option<local_ai::LocalLlmServer>>,
-    files: tempfile::TempDir,
     data: PathBuf,
     client: reqwest::Client,
+    model_preloader: local_ai::ModelPreloader,
 }
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
-}
-
-fn cleanup_stale_temp_dirs(base: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep || !path.is_dir() {
-            continue;
-        }
-        let is_zflow = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("zflow-"))
-            .unwrap_or(false);
-        if is_zflow {
-            let _ = std::fs::remove_dir_all(&path);
-        }
-    }
 }
 
 fn write_settings_atomic(data_dir: &Path, settings: &serde_json::Value) -> Result<()> {
@@ -109,7 +87,7 @@ fn start_watcher(
     keys: Vec<u8>,
     mic: String,
     hands_free: bool,
-    events: Channel<String>,
+    events: Channel<WatcherEvent>,
 ) -> Result<()> {
     if keys.is_empty() || keys.len() > 3 || keys.contains(&0) || mic.len() > 512 {
         return Err("Invalid talk key or microphone".into());
@@ -180,10 +158,37 @@ async fn read_selection() -> Result<String> {
 }
 
 #[tauri::command]
+async fn read_clipboard() -> Result<String> {
+    tokio::task::spawn_blocking(input::read_clipboard)
+        .await
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn list_local_models(
+    state: State<'_, Desktop>,
+    local_url: String,
+) -> Result<Vec<local_ai::LocalModel>> {
+    local_ai::list_local_models(&state.client, &local_url).await
+}
+
+#[tauri::command]
+async fn preload_models(
+    state: State<'_, Desktop>,
+    targets: Vec<local_ai::PreloadTarget>,
+) -> Result<()> {
+    state.model_preloader.preload_many(targets);
+    Ok(())
+}
+
+#[tauri::command]
 async fn transcribe(
     state: State<'_, Desktop>,
     clip_id: u64,
-    local_command: String,
+    local_url: String,
+    local_model: Option<String>,
+    prompt: Option<String>,
+    dictionary_words: Option<Vec<String>>,
 ) -> Result<String> {
     let clip = state
         .clips
@@ -196,7 +201,15 @@ async fn transcribe(
         return Ok(String::new());
     }
 
-    local_ai::transcribe_local(state.files.path(), &local_command, &clip.samples).await
+    local_ai::transcribe_local_http(
+        &state.client,
+        &local_url,
+        local_model.as_deref(),
+        &clip.samples,
+        prompt.as_deref(),
+        dictionary_words.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -206,75 +219,22 @@ async fn polish(
     system_prompt: String,
     user_content: String,
     instruction: Option<String>,
-    provider: Option<String>,
-    local_url: Option<String>,
+    local_url: String,
     local_model: Option<String>,
-    local_exe: Option<String>,
-    local_model_path: Option<String>,
+    temperature: Option<f64>,
+    enable_thinking: Option<bool>,
 ) -> Result<String> {
-    match provider.as_deref().unwrap_or("local_gguf") {
-        "local_server" => {
-            let base = local_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(local_ai::DEFAULT_LOCAL_REFINE_URL);
-            local_ai::polish_local_http(
-                &state.client,
-                base,
-                local_model.as_deref(),
-                &system_prompt,
-                &user_content,
-                instruction.as_deref(),
-            )
-            .await
-        }
-        "local_gguf" => {
-            let (exe, is_server) =
-                local_ai::validate_local_llm_exe(local_exe.as_deref().unwrap_or_default())?;
-            let model_path =
-                local_ai::validate_gguf_model_path(local_model_path.as_deref().unwrap_or_default())?;
-            if is_server {
-                let base_url = {
-                    let mut guard = state.local_llm.lock().await;
-                    let reuse = match guard.as_mut() {
-                        Some(srv) if srv.matches(&exe, &model_path) => {
-                            srv.is_alive().then(|| srv.base_url())
-                        }
-                        _ => None,
-                    };
-                    if let Some(url) = reuse {
-                        url
-                    } else {
-                        guard.take();
-                        let srv =
-                            local_ai::start_local_llm_server(&state.client, &exe, &model_path).await?;
-                        let url = srv.base_url();
-                        *guard = Some(srv);
-                        url
-                    }
-                };
-                local_ai::polish_local_http(
-                    &state.client,
-                    &base_url,
-                    Some("local-model"),
-                    &system_prompt,
-                    &user_content,
-                    instruction.as_deref(),
-                )
-                .await
-            } else {
-                local_ai::polish_local_cli(
-                    &exe,
-                    &model_path,
-                    &system_prompt,
-                    &user_content,
-                    instruction.as_deref(),
-                )
-                .await
-            }
-        }
-        _ => Err("Select a local refinement model in Settings.".into()),
-    }
+    local_ai::polish_local_http(
+        &state.client,
+        &local_url,
+        local_model.as_deref(),
+        &system_prompt,
+        &user_content,
+        instruction.as_deref(),
+        temperature,
+        enable_thinking,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -308,53 +268,6 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<()> {
     }
 }
 
-#[tauri::command]
-async fn pick_whisper_executable(app: tauri::AppHandle) -> Result<Option<String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Select Whisper executable")
-        .add_filter("Executable", &["exe"])
-        .pick_file(move |picked| {
-            let path = picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().into_owned()));
-            let _ = tx.send(path);
-        });
-    rx.await.map_err(error)
-}
-
-#[tauri::command]
-async fn pick_gguf_model(app: tauri::AppHandle) -> Result<Option<String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Select local GGUF model")
-        .add_filter("GGUF model", &["gguf"]);
-    let default_dir = Path::new(r"C:\Storage\zcode\local_models");
-    if default_dir.is_dir() {
-        dialog = dialog.set_directory(default_dir);
-    }
-    dialog.pick_file(move |picked| {
-        let path = picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().into_owned()));
-        let _ = tx.send(path);
-    });
-    rx.await.map_err(error)
-}
-
-#[tauri::command]
-async fn pick_llm_executable(app: tauri::AppHandle) -> Result<Option<String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Select local LLM executable (llama-server.exe or llama-cli.exe)")
-        .add_filter("Executable", &["exe"])
-        .pick_file(move |picked| {
-            let path = picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().into_owned()));
-            let _ = tx.send(path);
-        });
-    rx.await.map_err(error)
-}
-
 fn show(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -373,12 +286,13 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
-        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let data = app.path().home_dir()?.join(".zflow");
             std::fs::create_dir_all(&data)?;
-            let files = tempfile::Builder::new().prefix("zflow-").tempdir()?;
-            cleanup_stale_temp_dirs(&std::env::temp_dir(), files.path());
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let model_preloader = local_ai::ModelPreloader::new(client.clone());
 
             app.manage(Desktop {
                 watcher: Mutex::new(None),
@@ -386,12 +300,9 @@ fn main() {
                 audio: AudioController::new(),
                 clips: Arc::new(Mutex::new(HashMap::new())),
                 next_clip_id: Arc::new(AtomicU64::new(1)),
-                local_llm: tokio::sync::Mutex::new(None),
-                files,
                 data,
-                client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?,
+                client,
+                model_preloader,
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -426,10 +337,6 @@ fn main() {
                         if let Ok(mut overlay) = state.overlay.lock() {
                             overlay.take();
                         }
-                        if let Ok(mut llm) = state.local_llm.try_lock() {
-                            llm.take();
-                        }
-                        let _ = std::fs::remove_dir_all(state.files.path());
                         app.exit(0);
                     }
                     _ => {}
@@ -469,62 +376,16 @@ fn main() {
             set_recording_indicator,
             paste_text,
             read_selection,
+            read_clipboard,
+            list_local_models,
+            preload_models,
             transcribe,
             polish,
             notify_paste,
             play_cue,
             get_autostart,
-            set_autostart,
-            pick_whisper_executable,
-            pick_gguf_model,
-            pick_llm_executable
+            set_autostart
         ])
         .run(tauri::generate_context!())
         .expect("ZFlow failed to start");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs::OpenOptions, io::Read, io::Write, os::windows::fs::OpenOptionsExt};
-
-    #[test]
-    fn cleanup_stale_temp_dirs_removes_old_and_keeps_active() -> std::io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let stale = root.path().join("zflow-stale123");
-        let active = root.path().join("zflow-active456");
-        let unrelated = root.path().join("other-dir");
-        std::fs::create_dir_all(&stale)?;
-        std::fs::create_dir_all(&active)?;
-        std::fs::create_dir_all(&unrelated)?;
-        std::fs::write(stale.join("hold.wav"), b"old")?;
-
-        cleanup_stale_temp_dirs(root.path(), &active);
-        assert!(!stale.exists());
-        assert!(active.exists());
-        assert!(unrelated.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn temp_wav_file_is_readable_with_read_only_sharing() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut file = tempfile::Builder::new().suffix(".txt").tempfile_in(dir.path())?;
-        let text = "Café 👋\r\nNext line";
-        file.write_all(text.as_bytes())?;
-        let input = file.into_temp_path();
-        let path: &Path = input.as_ref();
-        let mut content = String::new();
-        OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(path)?
-            .read_to_string(&mut content)?;
-        assert_eq!(content, text);
-
-        let path = path.to_owned();
-        drop(input);
-        assert!(!path.exists());
-        Ok(())
-    }
 }

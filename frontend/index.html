@@ -81,10 +81,11 @@
   <div class="head"><h1>Style</h1></div>
   <div class="modes" id="modes"></div>
   <label class="f" id="stylePromptField" hidden><span id="stylePromptLabel">Custom style prompt</span><textarea id="customTxt" rows="4" placeholder="Write instructions for how ZFlow should rewrite your dictation…"></textarea></label>
-  <div class="cmd-row">
+  <label class="f" id="styleEffectiveField"><span id="styleEffectiveLabel">Style prompt</span><textarea id="styleEffectiveTxt" class="is-locked" rows="6" readonly></textarea><small id="styleEffectiveHint" hidden></small></label>
+  <div class="cmd-row" id="cmdRow">
     <label class="tog cmd-tog">
       <input type="checkbox" id="commandMode">
-      <span>Command Mode <small>Say “Hey <span id="wakeEx">ZFlow</span>, …” to edit or write</small></span>
+      <span>Command Mode <small id="cmdHint">Say “Hey <span id="wakeEx">ZFlow</span>, …” to edit or write</small></span>
     </label>
     <input id="wake" class="cmd-wake" aria-label="Wake phrase" placeholder="ZFlow">
   </div>
@@ -92,13 +93,15 @@
 
 <section class="view" id="v-dict">
   <div class="head"><h1>Dictionary</h1></div>
-  <form class="add" id="dictAdd"><input id="dFrom" aria-label="Heard as" placeholder="Heard as (e.g. claude code)" required><input id="dTo" aria-label="Write as" placeholder="Write as (e.g. Claude Code)" required><button>Add word</button></form>
+  <form class="add add-single" id="dictAdd"><input id="dWord" aria-label="Word or phrase" placeholder="Add a word or phrase (e.g. Claude Code, n8n)" required><button>Add word</button></form>
   <div class="rows" id="dictRows"></div>
 </section>
 
 <section class="view" id="v-snips">
   <div class="head"><h1>Snippets</h1></div>
-  <form class="add" id="snipAdd"><input id="sTrig" aria-label="Spoken trigger" placeholder="Trigger (e.g. my calendar link)" required><textarea id="sText" aria-label="Expanded text" rows="1" placeholder="Expands to…" required></textarea><button>Add snippet</button></form>
+  <form class="add" id="snipAdd"><input id="sTrig" maxlength="100" aria-label="Spoken trigger" placeholder="Trigger (e.g. my calendar link)" required><textarea id="sText" aria-label="Expanded text" rows="1" placeholder="Expands to…" required></textarea><button>Add snippet</button></form>
+  <div class="snip-vars" id="snipVars" aria-label="Insert snippet variable"></div>
+  <div class="snip-preview" id="snipPreview" hidden></div>
   <div class="rows" id="snipRows"></div>
 </section>
 
@@ -108,16 +111,19 @@
     <section class="settings-card">
       <div class="card-head">
         <h2>Speech-to-text</h2>
-        <p class="card-sub">Converts your voice recording into raw text with Local Whisper.</p>
+        <p class="card-sub">Transcribes your recording via an OpenAI-compatible local server (Lemonade, whisper-server, etc.).</p>
       </div>
       <div class="set-grid">
-        <div class="f full" id="sttLocalField">
-          <label for="localCmd">Local Whisper command</label>
+        <label class="f">Server URL<input id="sttUrl" placeholder="http://127.0.0.1:13305/v1"></label>
+        <div class="f">
+          <label for="sttModel">Model</label>
           <div class="inline-field">
-            <input id="localCmd" placeholder="whisper-cli.exe … -f &quot;{file}&quot;">
-            <button type="button" id="pickWhisper">Browse…</button>
+            <select id="sttModel"><option value="" data-placeholder="true">Select a model…</option></select>
+            <button type="button" id="refreshSttModels" title="Fetch models from server">Refresh</button>
           </div>
-          <small><code>{file}</code> is replaced with the 16 kHz WAV recording.</small>
+        </div>
+        <div class="full card-actions">
+          <small id="sttModelsStatus" class="key-status"></small>
         </div>
       </div>
     </section>
@@ -128,44 +134,29 @@
           <h2>Text refinement</h2>
           <p class="card-sub">Cleans up punctuation, filler words, styles, and Command Mode.</p>
         </div>
-        <div class="seg" id="refineSeg" role="radiogroup" aria-label="Text refinement provider">
-          <button type="button" data-refine="local" aria-pressed="true">Local model</button>
+        <div class="seg" id="refineSeg" role="radiogroup" aria-label="Text refinement">
+          <button type="button" data-refine="local" aria-pressed="true">Local server</button>
           <button type="button" data-refine="off" aria-pressed="false">Off</button>
         </div>
       </div>
 
       <div class="set-grid" id="refineLocalFields">
-        <label class="f full">Local runtime<select id="localRefineMode">
-          <option value="gguf">Local GGUF file (llama-server.exe / llama-cli.exe)</option>
-          <option value="server">OpenAI-compatible local server (Ollama / LM Studio / llama-server)</option>
-        </select></label>
-
-        <div class="f full" id="refineGgufFields">
-          <label for="localRefineModelPath">GGUF model file</label>
+        <label class="f">Server URL<input id="localRefineUrl" placeholder="http://127.0.0.1:13305/v1"></label>
+        <div class="f">
+          <label for="localRefineModel">Model</label>
           <div class="inline-field">
-            <input id="localRefineModelPath" placeholder="C:\Storage\zcode\local_models\qwen2.5-3b-instruct-q4_k_m.gguf">
-            <button type="button" id="pickGguf">Browse…</button>
+            <select id="localRefineModel"><option value="" data-placeholder="true">Select a model…</option></select>
+            <button type="button" id="refreshRefineModels" title="Fetch models from server">Refresh</button>
           </div>
         </div>
-        <div class="f full" id="refineExeFields">
-          <label for="localRefineExe">LLM executable</label>
-          <div class="inline-field">
-            <input id="localRefineExe" placeholder="C:\Storage\zcode\local_models\bin\llama\llama-server.exe">
-            <button type="button" id="pickLlmExe">Browse…</button>
-          </div>
-          <small><code>llama-server.exe</code> stays warm in GPU memory; <code>llama-cli.exe</code> runs per dictation.</small>
-        </div>
-
-        <label class="f" id="refineUrlField" hidden>Server URL<input id="localRefineUrl" placeholder="http://127.0.0.1:11434/v1"></label>
-        <label class="f" id="refineModelField" hidden>Model name<input id="localRefineModel" placeholder="qwen2.5:3b"></label>
 
         <div class="full card-actions">
-          <button type="button" id="testRefineLocal">Test local model</button>
+          <button type="button" id="testRefineLocal">Test</button>
           <small id="refineLocalStatus" class="key-status"></small>
         </div>
       </div>
 
-      <p class="card-note" id="refineOffNote" hidden>AI clean-up is off. Dictation uses basic punctuation (or Raw mode). Command Mode requires a local model.</p>
+      <p class="card-note" id="refineOffNote" hidden>AI clean-up is off. Dictation uses basic punctuation. Command Mode requires a local refinement server.</p>
     </section>
 
     <section class="settings-card">

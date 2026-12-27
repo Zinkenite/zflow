@@ -1,6 +1,7 @@
 use crate::audio::{AudioController, CapturedAudio};
 use crate::input::ZFLOW_EXTRA_INFO;
 use crate::overlay::{OverlayHandle, OverlayPhase};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -26,9 +27,39 @@ use windows::Win32::{
 const HANDS_FREE_TAP_MAX_MS: u64 = 300;
 const HANDS_FREE_MAX_DURATION_MS: u64 = 600_000; // 10 minutes
 const MIN_TRANSCRIBE_SECS: f64 = 0.4;
+const MAX_PENDING_CLIPS: usize = 4;
 const WM_SYNC_TIMER: u32 = WM_APP + 2;
 const STATE_TIMER_ID: usize = 1;
 const LOCK_TIMER_MS: u32 = 1000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WatcherEvent {
+    Ready,
+    HookFail,
+    Exit,
+    Warn { message: String },
+    RecordErr { message: String },
+    Down { manual: bool },
+    ManualRejected,
+    Locked,
+    Short,
+    Cancelled,
+    Stopped,
+    Saved { clip_id: u64, secs: f64 },
+    Level { level: u8 },
+}
+
+fn store_clip_bounded(clips: &mut HashMap<u64, CapturedAudio>, id: u64, clip: CapturedAudio) {
+    while clips.len() >= MAX_PENDING_CLIPS {
+        if let Some(&oldest_id) = clips.keys().min() {
+            clips.remove(&oldest_id);
+        } else {
+            break;
+        }
+    }
+    clips.insert(id, clip);
+}
 
 fn is_modifier_vk(vk: u8) -> bool {
     matches!(vk, 0xA0..=0xA5 | 0x5B | 0x5C | 0x10..=0x12)
@@ -259,7 +290,7 @@ struct HookContext {
     audio: AudioController,
     overlay: Arc<Mutex<Option<OverlayHandle>>>,
     mic: String,
-    events: Channel<String>,
+    events: Channel<WatcherEvent>,
     clips: Arc<Mutex<HashMap<u64, CapturedAudio>>>,
     next_clip_id: Arc<AtomicU64>,
     action_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<Action>>>>,
@@ -310,6 +341,24 @@ impl HookContext {
         for action in actions {
             match action {
                 Action::StartCapture { manual } => {
+                    let is_busy = self
+                        .machine
+                        .lock()
+                        .map(|mut m| {
+                            if m.busy {
+                                m.mode = CaptureMode::Idle;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if is_busy {
+                        if manual {
+                            let _ = self.events.send(WatcherEvent::ManualRejected);
+                        }
+                        continue;
+                    }
                     if let Ok(guard) = self.overlay.lock() {
                         if let Some(overlay) = guard.as_ref() {
                             overlay.set_phase(OverlayPhase::Rec);
@@ -323,22 +372,20 @@ impl HookContext {
                                 overlay.push_level(level);
                             }
                         }
-                        let _ = level_events.send(format!("level|{level}"));
+                        let _ = level_events.send(WatcherEvent::Level { level });
                     });
                     let err_events = self.events.clone();
-                    let on_error = Arc::new(move |msg: String| {
-                        let _ = err_events.send(format!("recorderr {msg}"));
+                    let on_error = Arc::new(move |message: String| {
+                        let _ = err_events.send(WatcherEvent::RecordErr { message });
                     });
                     match self.audio.start_capture(self.mic.clone(), on_level, on_error) {
                         Ok(warning) => {
-                            if let Some(warn) = warning {
-                                let _ = self.events.send(format!("warn {warn}"));
+                            if let Some(message) = warning {
+                                let _ = self.events.send(WatcherEvent::Warn { message });
                             }
-                            let _ = self
-                                .events
-                                .send(if manual { "DOWN manual" } else { "DOWN" }.into());
+                            let _ = self.events.send(WatcherEvent::Down { manual });
                         }
-                        Err(err) => {
+                        Err(message) => {
                             if let Ok(mut m) = self.machine.lock() {
                                 m.mode = CaptureMode::Idle;
                             }
@@ -347,7 +394,7 @@ impl HookContext {
                                     overlay.set_phase(OverlayPhase::Idle);
                                 }
                             }
-                            let _ = self.events.send(format!("recorderr {err}"));
+                            let _ = self.events.send(WatcherEvent::RecordErr { message });
                         }
                     }
                 }
@@ -357,7 +404,7 @@ impl HookContext {
                             overlay.set_phase(OverlayPhase::Locked);
                         }
                     }
-                    let _ = self.events.send("LOCKED".into());
+                    let _ = self.events.send(WatcherEvent::Locked);
                 }
                 Action::CancelCapture => {
                     self.audio.cancel_capture();
@@ -366,48 +413,54 @@ impl HookContext {
                             overlay.set_phase(OverlayPhase::Idle);
                         }
                     }
-                    let _ = self.events.send("CANCELLED".into());
+                    let _ = self.events.send(WatcherEvent::Cancelled);
                 }
                 Action::StopCapture => {
+                    if let Ok(mut m) = self.machine.lock() {
+                        m.set_busy(true);
+                    }
                     match self.audio.stop_capture() {
                         Ok(clip) => {
                             if clip.duration_secs < MIN_TRANSCRIBE_SECS {
+                                if let Ok(mut m) = self.machine.lock() {
+                                    m.set_busy(false);
+                                }
                                 if let Ok(guard) = self.overlay.lock() {
                                     if let Some(overlay) = guard.as_ref() {
                                         overlay.set_phase(OverlayPhase::Idle);
                                     }
                                 }
-                                let _ = self.events.send("SHORT".into());
+                                let _ = self.events.send(WatcherEvent::Short);
                             } else {
-                                if let Ok(mut m) = self.machine.lock() {
-                                    m.set_busy(true);
-                                }
                                 if let Ok(guard) = self.overlay.lock() {
                                     if let Some(overlay) = guard.as_ref() {
                                         overlay.set_phase(OverlayPhase::Busy);
                                     }
                                 }
-                                let _ = self.events.send("STOPPED".into());
-                                let id = self.next_clip_id.fetch_add(1, Ordering::Relaxed);
+                                let _ = self.events.send(WatcherEvent::Stopped);
+                                let clip_id = self.next_clip_id.fetch_add(1, Ordering::Relaxed);
                                 let secs = clip.duration_secs;
                                 if let Ok(mut map) = self.clips.lock() {
-                                    map.insert(id, clip);
+                                    store_clip_bounded(&mut map, clip_id, clip);
                                 }
-                                let _ = self.events.send(format!("SAVED|{id}|{secs:.3}"));
+                                let _ = self.events.send(WatcherEvent::Saved { clip_id, secs });
                             }
                         }
-                        Err(err) => {
+                        Err(message) => {
+                            if let Ok(mut m) = self.machine.lock() {
+                                m.set_busy(false);
+                            }
                             if let Ok(guard) = self.overlay.lock() {
                                 if let Some(overlay) = guard.as_ref() {
                                     overlay.set_phase(OverlayPhase::Idle);
                                 }
                             }
-                            let _ = self.events.send(format!("recorderr {err}"));
+                            let _ = self.events.send(WatcherEvent::RecordErr { message });
                         }
                     }
                 }
                 Action::ManualRejected => {
-                    let _ = self.events.send("manual rejected".into());
+                    let _ = self.events.send(WatcherEvent::ManualRejected);
                 }
             }
         }
@@ -503,7 +556,7 @@ impl WatcherHandle {
         hands_free: bool,
         audio: AudioController,
         overlay: Arc<Mutex<Option<OverlayHandle>>>,
-        events: Channel<String>,
+        events: Channel<WatcherEvent>,
         clips: Arc<Mutex<HashMap<u64, CapturedAudio>>>,
         next_clip_id: Arc<AtomicU64>,
     ) -> Result<Self, String> {
@@ -545,7 +598,7 @@ impl WatcherHandle {
                 {
                     Ok(h) => h,
                     Err(err) => {
-                        let _ = ctx.events.send("hookfail".into());
+                        let _ = ctx.events.send(WatcherEvent::HookFail);
                         let _ = ready_tx.send(Err(format!("Could not install keyboard hook: {err}")));
                         HOOK_CTX.with(|cell| *cell.borrow_mut() = None);
                         return;
@@ -553,7 +606,7 @@ impl WatcherHandle {
                 };
                 HOOK_HANDLE.with(|c| c.set(hook.0 as isize));
 
-                let _ = ctx.events.send("ready".into());
+                let _ = ctx.events.send(WatcherEvent::Ready);
                 let _ = ready_tx.send(Ok((tid, Arc::clone(&ctx))));
 
                 let mut msg = MSG::default();
@@ -600,7 +653,7 @@ impl WatcherHandle {
                     let _ = worker.join();
                 }
                 ctx.audio.cancel_capture();
-                let _ = ctx.events.send("EXIT".into());
+                let _ = ctx.events.send(WatcherEvent::Exit);
                 HOOK_CTX.with(|cell| {
                     *cell.borrow_mut() = None;
                 });
@@ -800,5 +853,25 @@ mod tests {
         let cancel_acts = sm.reconcile_released(&[0xA2]);
         assert_eq!(cancel_acts, vec![Action::CancelCapture]);
         assert_eq!(sm.mode, CaptureMode::Idle);
+    }
+
+    #[test]
+    fn store_clip_bounded_evicts_oldest_clips() {
+        let mut clips = HashMap::new();
+        for id in 1..=(MAX_PENDING_CLIPS as u64 + 3) {
+            store_clip_bounded(
+                &mut clips,
+                id,
+                CapturedAudio {
+                    samples: vec![id as i16],
+                    duration_secs: 1.0,
+                },
+            );
+        }
+        assert_eq!(clips.len(), MAX_PENDING_CLIPS);
+        assert!(!clips.contains_key(&1));
+        assert!(!clips.contains_key(&2));
+        assert!(!clips.contains_key(&3));
+        assert!(clips.contains_key(&(MAX_PENDING_CLIPS as u64 + 3)));
     }
 }

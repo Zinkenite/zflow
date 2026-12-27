@@ -15,13 +15,15 @@ fn main() {
             "set_recording_indicator",
             "paste_text",
             "read_selection",
+            "read_clipboard",
             "transcribe",
             "polish",
+            "list_local_models",
+            "preload_models",
             "notify_paste",
             "play_cue",
             "get_autostart",
             "set_autostart",
-            "pick_whisper_executable",
         ]),
     ))
     .expect("failed to build Tauri context");

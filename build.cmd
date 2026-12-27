@@ -12,8 +12,12 @@ if /I "%~1"=="installer" (
     set "PS_ARGS=-Installer"
     goto :run
 )
+if /I "%~1"=="install" (
+    set "PS_ARGS=-Installer -LaunchInstaller"
+    goto :run
+)
 if not "%~1"=="" (
-    echo Usage: %~nx0 [exe^|installer]
+    echo Usage: %~nx0 [exe^|installer^|install]
     exit /b 1
 )
 
@@ -23,10 +27,15 @@ echo   ZFlow Build
 echo   -----------
 echo   [1] Build EXE only
 echo   [2] Build EXE and NSIS installer
-echo   [3] Cancel
+echo   [3] Build EXE and NSIS installer, then launch installer
+echo   [4] Cancel
 echo.
-choice /C 123 /N /M "Select an option (1-3): "
-if errorlevel 3 exit /b 0
+choice /C 1234 /N /M "Select an option (1-4): "
+if errorlevel 4 exit /b 0
+if errorlevel 3 (
+    set "PS_ARGS=-Installer -LaunchInstaller"
+    goto :run
+)
 if errorlevel 2 (
     set "PS_ARGS=-Installer"
     goto :run

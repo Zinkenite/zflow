@@ -1,6 +1,7 @@
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{GlobalFree, HANDLE, HGLOBAL},
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -22,6 +23,25 @@ const CF_UNICODETEXT_ID: u32 = 13;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const CLIPBOARD_RETRIES: usize = 10;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+static SENTINEL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_sentinel() -> String {
+    let seq = SENTINEL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = seq
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ nanos
+        ^ ((std::process::id() as u64) << 32);
+    // SplitMix64 finalizer for well-distributed sentinel bits without pulling in `rand`.
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    format!("__ZFLOW_SEL_{x:016x}__")
+}
 
 pub fn encode_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -78,6 +98,50 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// Frees an allocated `HGLOBAL` unless ownership has been transferred to Windows via `SetClipboardData`.
+struct HGlobalGuard(Option<HGLOBAL>);
+
+impl HGlobalGuard {
+    fn alloc(len: usize) -> Result<Self, String> {
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, len) }
+            .map_err(|e| format!("Could not allocate clipboard buffer: {e}"))?;
+        Ok(Self(Some(hmem)))
+    }
+
+    fn handle(&self) -> HGLOBAL {
+        self.0.expect("HGlobalGuard already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for HGlobalGuard {
+    fn drop(&mut self) {
+        if let Some(hmem) = self.0.take() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+        }
+    }
+}
+
+fn write_clipboard_format(format: u32, bytes: &[u8]) -> Result<(), String> {
+    let mut guard = HGlobalGuard::alloc(bytes.len())?;
+    let hmem = guard.handle();
+    let ptr = unsafe { GlobalLock(hmem) };
+    if ptr.is_null() {
+        return Err("Could not lock clipboard buffer".into());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+    }
+    let _ = unsafe { GlobalUnlock(hmem) };
+    unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) }
+        .map_err(|e| format!("Could not write clipboard data: {e}"))?;
+    guard.disarm();
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 struct ClipboardSnapshot {
     entries: Vec<(u32, Vec<u8>)>,
@@ -118,33 +182,6 @@ impl ClipboardSnapshot {
         Self { entries }
     }
 
-    fn restore_if_still_holds(&self, pasted_text: &str) {
-        if get_clipboard_text().as_deref() != Some(pasted_text) {
-            return;
-        }
-        let Ok(_guard) = ClipboardGuard::open() else {
-            return;
-        };
-        if unsafe { EmptyClipboard() }.is_err() {
-            return;
-        }
-        for (format, bytes) in &self.entries {
-            if bytes.is_empty() {
-                continue;
-            }
-            if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
-                let ptr = unsafe { GlobalLock(hmem) };
-                if !ptr.is_null() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-                    }
-                    let _ = unsafe { GlobalUnlock(hmem) };
-                    let _ = unsafe { SetClipboardData(*format, Some(HANDLE(hmem.0))) };
-                }
-            }
-        }
-    }
-
     fn restore_if_unchanged(&self, expected_seq: u32) {
         if unsafe { GetClipboardSequenceNumber() } != expected_seq {
             return;
@@ -162,16 +199,7 @@ impl ClipboardSnapshot {
             if bytes.is_empty() {
                 continue;
             }
-            if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
-                let ptr = unsafe { GlobalLock(hmem) };
-                if !ptr.is_null() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-                    }
-                    let _ = unsafe { GlobalUnlock(hmem) };
-                    let _ = unsafe { SetClipboardData(*format, Some(HANDLE(hmem.0))) };
-                }
-            }
+            let _ = write_clipboard_format(*format, bytes);
         }
     }
 }
@@ -192,22 +220,13 @@ impl Drop for SelectionRestoreGuard {
 
 fn set_clipboard_text(text: &str) -> Result<u32, String> {
     let wide = encode_utf16_nul(text);
-    let byte_len = wide.len() * 2;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+    };
     {
         let _guard = ClipboardGuard::open()?;
         unsafe { EmptyClipboard() }.map_err(|e| format!("Could not clear clipboard: {e}"))?;
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
-            .map_err(|e| format!("Could not allocate clipboard buffer: {e}"))?;
-        let ptr = unsafe { GlobalLock(hmem) };
-        if ptr.is_null() {
-            return Err("Could not lock clipboard buffer".into());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
-        }
-        let _ = unsafe { GlobalUnlock(hmem) };
-        unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))) }
-            .map_err(|e| format!("Could not write clipboard text: {e}"))?;
+        write_clipboard_format(CF_UNICODETEXT_ID, bytes)?;
     }
     Ok(unsafe { GetClipboardSequenceNumber() })
 }
@@ -229,6 +248,10 @@ fn get_clipboard_text() -> Option<String> {
     let text = decode_utf16_nul(slice);
     let _ = unsafe { GlobalUnlock(hglobal) };
     Some(text)
+}
+
+pub fn read_clipboard() -> String {
+    get_clipboard_text().unwrap_or_default()
 }
 
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -265,7 +288,7 @@ fn send_checked_inputs(target: usize, inputs: &[INPUT]) -> Result<(), String> {
 pub fn paste_text(text: &str, enter: bool, restore_clipboard: bool) -> Result<(), String> {
     let target = unsafe { GetForegroundWindow() }.0 as usize;
     let snapshot = restore_clipboard.then(ClipboardSnapshot::capture);
-    let _seq_after_set = set_clipboard_text(text)?;
+    let seq_after_set = set_clipboard_text(text)?;
 
     let paste_keys = [
         key_input(VK_CONTROL, false),
@@ -282,10 +305,9 @@ pub fn paste_text(text: &str, enter: bool, restore_clipboard: bool) -> Result<()
     }
 
     if let Some(snapshot) = snapshot {
-        let pasted = text.to_owned();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
-            snapshot.restore_if_still_holds(&pasted);
+            snapshot.restore_if_unchanged(seq_after_set);
         });
     }
     Ok(())
@@ -294,7 +316,7 @@ pub fn paste_text(text: &str, enter: bool, restore_clipboard: bool) -> Result<()
 pub fn read_selection() -> Result<String, String> {
     let target = unsafe { GetForegroundWindow() }.0 as usize;
     let snapshot = ClipboardSnapshot::capture();
-    let sentinel = format!("__ZFLOW_SEL_{:016x}__", rand::random::<u64>());
+    let sentinel = next_sentinel();
     let seq_after_set = set_clipboard_text(&sentinel)?;
     let mut restore = SelectionRestoreGuard {
         snapshot,
@@ -349,5 +371,14 @@ mod tests {
             interpret_selection(Some("    let x = 1;\n".to_owned()), sentinel),
             "    let x = 1;\n"
         );
+    }
+
+    #[test]
+    fn generates_unique_sentinels() {
+        let a = next_sentinel();
+        let b = next_sentinel();
+        assert_ne!(a, b);
+        assert!(a.starts_with("__ZFLOW_SEL_"));
+        assert!(a.ends_with("__"));
     }
 }
